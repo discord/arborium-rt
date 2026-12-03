@@ -1,0 +1,61 @@
+From d9d960c26a07aee254012ab3b83e7d64bdfe473f
+From: Brad Buchanan <brad.buchanan@discordapp.com>
+Date: Wed, 2 Nov 2026 17:20:00 -0800
+Subject: Fix scanner bugs in Perl, PHP, TLA+
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Fix three scanner bugs that can hang or corrupt the highlighter.
+
+Perl: The scanner's comment skip wasn't stopping at end of input. An embedded Perl range
+      might never hit the existing newline guard, and could spin forever.
+      Fixed with an EOF check.
+PHP:  array_delete(&array_pop(...)) underflows the array size and could write out of bounds
+      in WASM memory when a heredoc/nowdoc closes.
+      Pulling array_pop result into a local fixes this.
+TLA+: Same bug as PHP when a PlusCal block closes.
+---
+diff --git a/langs/group-hazel/perl/def/grammar/scanner.c b/langs/group-hazel/perl/def/grammar/scanner.c
+index 7020950..bb90ebc 100644
+--- a/langs/group-hazel/perl/def/grammar/scanner.c
++++ b/langs/group-hazel/perl/def/grammar/scanner.c
+@@ -904,7 +904,7 @@ bool tree_sitter_perl_external_scanner_scan(void *payload, TSLexer *lexer,
+       // operator followed by a comment as the quote char
+       if (c == '#') {
+         ADVANCE_C;
+-        while (lexer->get_column(lexer)) ADVANCE_C;
++        while (lexer->get_column(lexer) && !lexer->eof(lexer)) ADVANCE_C;
+       }
+       if (lexer->eof(lexer)) return false;
+       // TODO - in theory there could be POD here that we needa skip over (EYES ROLL)
+diff --git a/langs/group-hazel/php/def/grammar/common/scanner.h b/langs/group-hazel/php/def/grammar/common/scanner.h
+index e16a21e..31b0d9f 100644
+--- a/langs/group-hazel/php/def/grammar/common/scanner.h
++++ b/langs/group-hazel/php/def/grammar/common/scanner.h
+@@ -465,7 +465,8 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+         array_delete(&word);
+ 
+         lexer->mark_end(lexer);
+-        array_delete(&array_pop(&scanner->heredocs).word);
++        Heredoc closed = array_pop(&scanner->heredocs);
++        array_delete(&closed.word);
+         return true;
+     }
+ 
+diff --git a/langs/group-moss/tlaplus/def/grammar/scanner.c b/langs/group-moss/tlaplus/def/grammar/scanner.c
+index 6ddf375..bf24441 100644
+--- a/langs/group-moss/tlaplus/def/grammar/scanner.c
++++ b/langs/group-moss/tlaplus/def/grammar/scanner.c
+@@ -1982,7 +1982,8 @@
+         // Exiting PlusCal block; rehydrate context then pop
+         CharArray* next = array_back(&this->enclosing_contexts);
+         scanner_deserialize(&this->current_context, next->contents, next->size);
+-        array_delete(&array_pop(&this->enclosing_contexts));
++        CharArray closed = array_pop(&this->enclosing_contexts);
++        array_delete(&closed);
+         lexer->result_symbol = PCAL_END;
+         return true;
+       } else {
+--
+2.50.1
