@@ -241,6 +241,18 @@
     (dot_index_expression
       field: (identifier) @function))
 
+; For (func)() and (foo.func)()
+(function_call
+  name: (parenthesized_expression
+    (as_expr
+      .
+      [
+        (identifier) @function.call
+        (dot_index_expression
+          field: (identifier) @function)
+      ]
+      )))
+
 (namecall_index_expression
   method: (identifier) @function.method.call)
 
@@ -250,7 +262,11 @@
 
 
 (function_call
-  (identifier) @function.builtin
+  [
+    (identifier) @function.builtin
+    (parenthesized_expression
+      (as_expr . (identifier) @function.builtin))
+  ]
   ; format-ignore
   (#any-of? @function.builtin
     ; built-in functions
@@ -262,14 +278,6 @@
     "__idiv" "__index" "__le" "__len" "__lt" "__metatable" "__mod" "__mode" "__mul" "__name" "__newindex"
     "__pairs" "__pow" "__shl" "__shr" "__sub" "__tostring" "__unm" "__iter"))
 
-
-
-
-; Attributes
-(attribute "@" @attribute)
-(attribute "@[" @attribute)
-(attribute name: (identifier) @attribute)
-(parattr name: (identifier) @attribute)
 
 
 ; Punctuations
@@ -308,6 +316,18 @@
     "<"
     ">"
   ] @punctuation.bracket)
+
+
+
+; Attributes
+(attribute "@" @attribute)
+(attribute [
+  "@["
+  "]"
+  ] @attribute)
+(attribute name: (identifier) @attribute)
+(parattr name: (identifier) @attribute)
+
 
 
 ; Comments
