@@ -99,9 +99,9 @@ it("abandons a parse that drains the pool", async () => {
 		expect(parsed.out_of_fuel).toBe(true);
 
 		// The fuel assertions above are the real check. This is a loose
-		// backstop with headroom for a slow CI box: ~250 ms locally, against
-		// ~3 s unbounded.
-		expect(elapsed).toBeLessThan(1500);
+		// backstop with headroom for a slow CI box: ~250 ms locally (CI has
+		// taken ~1.3 s), against ~3 s unbounded.
+		expect(elapsed).toBeLessThan(3000);
 	} finally {
 		session.free();
 		markdown.unregister();
@@ -110,9 +110,15 @@ it("abandons a parse that drains the pool", async () => {
 });
 
 it("charges recovery that keeps rebuilding one ERROR node", async () => {
-	// Counting parser operations alone, this input costs ~1/7 of what its
-	// time says, so the pool lets it run ~1.7 s. Charging the children each
-	// rebuilt node summarizes cuts it off as early as the other attacks.
+	// Rebuilding the ERROR node summarizes ~N²/2 children over N skipped
+	// tokens, while every other term in the parse cost model grows linearly.
+	// Measured, this input's parse fuel is ~4,400·N + N² for N repeats of
+	// `a `, the N² being the summarized-children charge. At N = 12,500 the
+	// linear terms come to ~55e6, half the pool, and the summarized children
+	// bring it to ~210e6, so it runs out of fuel only because that charge
+	// is there. (At N = 25,000 the linear terms alone already come to about
+	// the pool, which is why an out-of-fuel check can't be the guard at
+	// that size.)
 	const runtime = await loadArboriumRuntime();
 	const [wasm, highlights] = await Promise.all([
 		readFile(JAVASCRIPT_GRAMMAR_WASM),
@@ -127,7 +133,7 @@ it("charges recovery that keeps rebuilding one ERROR node", async () => {
 	const session = javascript.createSession();
 	try {
 		const start = performance.now();
-		session.setText(`\`${"a ".repeat(25_000)}`);
+		session.setText(`\`${"a ".repeat(12_500)}`);
 		const elapsed = performance.now() - start;
 
 		const result = session.highlightToSpans();
@@ -135,9 +141,10 @@ it("charges recovery that keeps rebuilding one ERROR node", async () => {
 		expect(result.outOfFuelLanguages).toEqual(["javascript"]);
 		expect(result.parseFuelUsed).toBeGreaterThanOrEqual(HIGHLIGHT_FUEL);
 		expect(result.parseFuelUsed).toBeLessThan(HIGHLIGHT_FUEL * 1.05);
-		// ~290 ms locally, against ~1.7 s were the rebuilds not charged and
-		// ~2 s unbounded. Loose backstop for a slow CI box.
-		expect(elapsed).toBeLessThan(1000);
+		// The fuel assertions above are the real check. This is a loose
+		// backstop: ~290 ms locally, but CI runners have taken over 1.3 s
+		// while other test files run in parallel.
+		expect(elapsed).toBeLessThan(3000);
 	} finally {
 		session.free();
 		javascript.unregister();
@@ -212,7 +219,8 @@ it("leaves the host document highlighted when an injected parse runs out", async
 		expect(result.outOfFuelLanguages).toContain("kotlin");
 		expect(result.outOfFuelLanguages).not.toContain("markdown");
 		expect(result.fuelUsed).toBeLessThan(HIGHLIGHT_FUEL * 1.05);
-		expect(elapsed).toBeLessThan(1500);
+		// Loose backstop for a slow CI box; the fuel assertions are the check.
+		expect(elapsed).toBeLessThan(3000);
 	} finally {
 		session.free();
 		markdown.unregister();
@@ -253,8 +261,8 @@ it("bounds a document's parsing by the pool, not by the number of injected block
 		expect(result.fuelUsed).toBeLessThan(HIGHLIGHT_FUEL * 1.05);
 		// ~280 ms locally, against ~49 ms per block (~490 ms for all ten)
 		// were each block given its own allotment. Loose backstop for a slow
-		// CI box.
-		expect(elapsed).toBeLessThan(1500);
+		// CI box; the out-of-fuel assertion above is what tells the two apart.
+		expect(elapsed).toBeLessThan(3000);
 	} finally {
 		session.free();
 		markdown.unregister();

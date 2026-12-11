@@ -85,8 +85,9 @@ it("caps query cost on a kotlin chain-method DoS via the fuel pool", async () =>
 		// The fuel assertions above are the real check — they hold exactly on
 		// any machine. This is a loose backstop for cost the fuel meter does
 		// not see (span post-processing), with enough headroom for a slow or
-		// loaded CI box: ~230 ms locally, against ~3 s pre-fix at this depth.
-		expect(elapsed).toBeLessThan(2000);
+		// loaded CI box: ~230 ms locally (CI has taken just over 2 s while
+		// other test files run in parallel), against ~3 s pre-fix at this depth.
+		expect(elapsed).toBeLessThan(3000);
 	} finally {
 		session.free();
 		grammar.unregister();
