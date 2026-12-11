@@ -1,0 +1,552 @@
+From 7dc51af755ca4dbcb48765185d64a98a40c454c6 Mon Sep 17 00:00:00 2001
+From: Will Nelson <will.nelson@discordapp.com>
+Date: Fri, 11 Dec 2026 18:34:40 +0000
+Subject: [PATCH] Fix elm, fsharp, tlaplus and cobol scanner memory-safety bugs
+
+Follow-up to 0010: the remaining scanner bugs from the same audit.
+
+elm:      `in` on the same line as its `let` closes a section by popping
+          the indent stack, with no check, so it could pop the base 0
+          that deserialize pushes. The 15-byte input `=let=""\n s=[]in`
+          does it. serialize then iterated `iter != len` from 1 with
+          len 0, reading up to ~1 KB past the array, and the next
+          VEC_BACK/VEC_POP read data[len - 1] with len 0 and wrapped len
+          to UINT32_MAX, so the next push wrote outside the allocation.
+          Never pop the base, guard the dedent loop, and loop `iter < len`.
+          Found by fuzzing; the fixed scanner ran ~106k fuzz inputs clean.
+          serialize's size check (`3 + indents + runback`) also undercounted
+          the real size (`5 + runback + indents`), so with 1020 indents
+          on the stack the indent loop stopped at 1024 bytes and dropped
+          the deepest indent; the dedents after it then closed the wrong
+          sections. Size the state exactly and write all of it or none,
+          and decline to open a section that wouldn't fit (with a byte
+          of headroom for the entry the next newline can add to the
+          runback), as 0010 does for markdown and perl.
+          The runback count was one byte, but a newline queues an entry
+          per section it closes: 300 open `let`s closed by one line at
+          column 0 serialized 255 entries, and the other END_SECTION
+          tokens were never emitted, leaving those sections open. The
+          count is now 2 bytes, which covers every state that fits.
+          Indents shared the runback's uint8_t vector, so a section
+          opened at column 256 or beyond was recorded as column mod 256
+          and later lines were compared against the wrong indent. They
+          are now uint16 (saturating), serialized in 2 bytes each, which
+          halves the sections that fit to ~508.
+fsharp:   then/and/with/else/elif popped the indent stack to emit DEDENT
+          without checking it was non-empty (the other pop sites do).
+          Not reproduced (~265k fuzz inputs with pop-on-empty trapping),
+          so this is defensive. serialize also wrote the uncapped
+          preprocessor count while writing at most 255 entries, which
+          would desync deserialize, and it truncated the indent stack at
+          1024 bytes (every indent past 1023 entries was dropped). Same
+          fix as elm: serialize writes all of the state or returns 0, the
+          scanner declines an indent or `#if` that wouldn't fit (or would
+          push the preprocessor count past the byte it is stored in), and
+          deserialize stops at `length`. The indents are uint16 columns
+          but were written one byte each, so a block opened at column
+          256 or beyond restored as column mod 256 and the lines after
+          it got the wrong DEDENTs. Write both bytes (~511 entries fit).
+          The live column is uint32 and was stored mod 65536 the same
+          way; saturate it to 16 bits before it is compared or pushed.
+          Columns from 65535 on then all compare equal, so such lines
+          still mis-indent, but no longer wrap to a small column.
+tlaplus:  `<99999999999>` overflowed the int32 proof-level parse (signed
+          overflow, UB); saturate past 9 digits. Columns are int16, so a
+          token past column 32767 wrapped negative; saturate instead.
+          nest_address is now int32: the PlusCal enclosing-context
+          snapshot is serialized to the heap without the 1024-byte cap,
+          so a 32768-deep proof stack would wrap the depth negative and
+          the restore would grow/memcpy by a huge size. 0010's bound
+          already keeps the live stack to ~250 (state is restored from
+          the last token before every scan), so this is belt and braces.
+          (0010's comment justifying its element-count checks by the
+          int16 casts is updated to match.)
+cobol:    start_with_word kept advancing every keyword pointer after the
+          keyword stopped matching, walking short ones (e.g. "author")
+          past their NUL while a long one ("procedure division") still
+          matched: a global-buffer over-read of up to ~70 bytes. And the
+          line-prefix-comment loop `while (column <= 5) advance` never
+          checked EOF, where advance is a no-op, so a file ending before
+          column 6 (e.g. `ab`) hung inside the scanner, beyond the reach
+          of the parse fuel. cobol is in DISABLED_GRAMMARS and ships in
+          neither package; fixed so the scanner is safe if it's enabled.
+---
+ langs/group-fern/elm/def/grammar/scanner.c    | 92 +++++++++++++++----
+ .../group-moss/tlaplus/def/grammar/scanner.c  | 32 +++++--
+ langs/group-rowan/cobol/def/grammar/scanner.c | 16 ++--
+ .../fsharp/def/grammar/common/scanner.h       | 91 +++++++++++++-----
+ 4 files changed, 177 insertions(+), 54 deletions(-)
+
+diff --git a/langs/group-fern/elm/def/grammar/scanner.c b/langs/group-fern/elm/def/grammar/scanner.c
+index 45b1ce6..b07b676 100644
+--- a/langs/group-fern/elm/def/grammar/scanner.c
++++ b/langs/group-fern/elm/def/grammar/scanner.c
+@@ -62,9 +62,18 @@ typedef struct {
+     uint8_t *data;
+ } vec;
+ 
++// Indents are columns, so they need more than the byte a runback entry
++// takes: in a uint8_t, a section opened at column 256 or beyond was stored
++// as column mod 256 and later lines were compared against the wrong indent.
++typedef struct {
++    uint32_t len;
++    uint32_t cap;
++    uint16_t *data;
++} indent_vec;
++
+ typedef struct {
+     uint32_t indent_length;
+-    vec indents;
++    indent_vec indents;
+     vec runback;
+ } Scanner;
+ 
+@@ -148,6 +157,31 @@ static void advance_to_line_end(TSLexer *lexer) {
+     }
+ }
+ 
++// The number of bytes tree_sitter_elm_external_scanner_serialize writes: the
++// 2-byte runback count and its entries, the indent_length length and bytes,
++// then two bytes per indent above the base 0.
++static size_t serialized_size(const Scanner *scanner) {
++    size_t indent_count = scanner->indents.len > 0 ? scanner->indents.len - 1 : 0;
++    return sizeof(uint16_t) + scanner->runback.len + 1 + sizeof(scanner->indent_length) +
++           indent_count * sizeof(uint16_t);
++}
++
++// Whether the state still serializes with one more section open. A newline
++// clears the runback, then replaces each indent it closes with a (smaller)
++// runback entry and adds at most one more entry, so one byte of headroom
++// keeps that scan's state serializable too, however many sections the
++// newline closes.
++static bool section_fits(const Scanner *scanner) {
++    return serialized_size(scanner) + sizeof(uint16_t) + 1 <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
++}
++
++// The column to record for a section. Columns past what an indent can hold
++// saturate instead of wrapping to a small one.
++static uint16_t section_column(TSLexer *lexer) {
++    uint32_t column = lexer->get_column(lexer);
++    return column > UINT16_MAX ? UINT16_MAX : (uint16_t)column;
++}
++
+ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     if (in_error_recovery(valid_symbols)) {
+         return false;
+@@ -244,7 +278,9 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+             found_in = true;
+         } else {
+             lexer->result_symbol = VIRTUAL_END_SECTION;
+-            VEC_POP(scanner->indents);
++            if (scanner->indents.len > 1) {
++                VEC_POP(scanner->indents);
++            }
+             return true;
+         }
+     }
+@@ -252,7 +288,13 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     // Open section if the grammar lets us but only push to indent stack if
+     // we go further down in the stack
+     if (valid_symbols[VIRTUAL_OPEN_SECTION] && !lexer->eof(lexer)) {
+-        VEC_PUSH(scanner->indents, lexer->get_column(lexer));
++        // Decline a section the state couldn't serialize (see
++        // section_fits): an indent pushed but not serialized is gone by the
++        // next token, and the dedents after it would close the wrong sections.
++        if (!section_fits(scanner)) {
++            return false;
++        }
++        VEC_PUSH(scanner->indents, section_column(lexer));
+         lexer->result_symbol = VIRTUAL_OPEN_SECTION;
+         return true;
+     }
+@@ -290,7 +332,8 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+         // multiple tokens to get back up to the right level
+         VEC_CLEAR(scanner->runback);
+ 
+-        while (scanner->indent_length <= VEC_BACK(scanner->indents)) {
++        while (scanner->indents.len > 0 &&
++               scanner->indent_length <= VEC_BACK(scanner->indents)) {
+             if (scanner->indent_length == VEC_BACK(scanner->indents)) {
+                 if (found_in) {
+                     VEC_PUSH(scanner->runback, 1);
+@@ -318,6 +361,9 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+                 break;
+             }
+             if (scanner->indent_length < VEC_BACK(scanner->indents)) {
++                if (scanner->indents.len == 1) {
++                    break;
++                }
+                 VEC_POP(scanner->indents);
+                 VEC_PUSH(scanner->runback, 1);
+                 found_in = false;
+@@ -413,16 +459,18 @@ unsigned tree_sitter_elm_external_scanner_serialize(void *payload,
+     Scanner *scanner = (Scanner *)payload;
+     size_t size = 0;
+ 
+-    if (3 + scanner->indents.len + scanner->runback.len >=
+-        TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
++    // Write all of the state or none of it: a truncated indent stack would
++    // restore with its deepest sections silently gone.
++    if (serialized_size(scanner) > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
+         return 0;
+     }
+ 
+-    size_t runback_count = scanner->runback.len;
+-    if (runback_count > UINT8_MAX) {
+-        runback_count = UINT8_MAX;
+-    }
+-    buffer[size++] = (char)runback_count;
++    // The count takes 2 bytes: one newline can close every open section, and
++    // each queues an entry here, so a 1-byte count dropped the END_SECTION
++    // tokens past 255 and left those sections open.
++    uint16_t runback_count = (uint16_t)scanner->runback.len;
++    memcpy(&buffer[size], &runback_count, sizeof(runback_count));
++    size += sizeof(runback_count);
+ 
+     if (runback_count > 0) {
+         memcpy(&buffer[size], scanner->runback.data, runback_count);
+@@ -436,11 +484,10 @@ unsigned tree_sitter_elm_external_scanner_serialize(void *payload,
+     }
+     size += indent_length_length;
+ 
+-    int iter = 1;
+-    for (; iter != scanner->indents.len &&
+-           size < TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
+-         ++iter) {
+-        buffer[size++] = (char)scanner->indents.data[iter];
++    if (scanner->indents.len > 1) {
++        size_t indents_size = (scanner->indents.len - 1) * sizeof(uint16_t);
++        memcpy(&buffer[size], &scanner->indents.data[1], indents_size);
++        size += indents_size;
+     }
+ 
+     return size;
+@@ -465,7 +512,9 @@ void tree_sitter_elm_external_scanner_deserialize(void *payload,
+     }
+ 
+     size_t size = 0;
+-    size_t runback_count = (unsigned char)buffer[size++];
++    uint16_t runback_count = 0;
++    memcpy(&runback_count, &buffer[size], sizeof(runback_count));
++    size += sizeof(runback_count);
+     VEC_GROW(scanner->runback, runback_count)
+     if (runback_count > 0) {
+         memcpy(scanner->runback.data, &buffer[size], runback_count);
+@@ -474,13 +523,18 @@ void tree_sitter_elm_external_scanner_deserialize(void *payload,
+     }
+ 
+     size_t indent_length_length = (unsigned char)buffer[size++];
++    if (indent_length_length > sizeof(scanner->indent_length)) {
++        indent_length_length = sizeof(scanner->indent_length);
++    }
+     if (indent_length_length > 0) {
+         memcpy(&scanner->indent_length, &buffer[size], indent_length_length);
+         size += indent_length_length;
+     }
+ 
+-    for (; size < length; size++) {
+-        VEC_PUSH(scanner->indents, (unsigned char)buffer[size]);
++    for (; size + sizeof(uint16_t) <= length; size += sizeof(uint16_t)) {
++        uint16_t indent;
++        memcpy(&indent, &buffer[size], sizeof(uint16_t));
++        VEC_PUSH(scanner->indents, indent);
+     }
+     assert(size == length);
+ }
+diff --git a/langs/group-moss/tlaplus/def/grammar/scanner.c b/langs/group-moss/tlaplus/def/grammar/scanner.c
+index cefbbba..3e49b2d 100644
+--- a/langs/group-moss/tlaplus/def/grammar/scanner.c
++++ b/langs/group-moss/tlaplus/def/grammar/scanner.c
+@@ -71,7 +71,11 @@
+   };
+ 
+   // Datatype used to record length of nested proofs & jlists.
+-  typedef int16_t nest_address;
++  // (int32, not int16: the PlusCal enclosing-context snapshot is serialized
++  // to the heap without the 1024-byte cap, so a 32768-deep jlist or proof
++  // stack would wrap an int16 depth negative and the restore would then
++  // grow/memcpy by a huge size.)
++  typedef int32_t nest_address;
+ 
+   // Datatype used to record column index of jlists.
+   typedef int16_t column_index;
+@@ -271,18 +275,29 @@
+         id.type = ProofStepIdType_NUMBERED;
+         id.level = 0;
+         int32_t multiplier = 1;
++        bool saturated = false;
+         for (size_t i = 0; i < raw_level->size; i++) {
+           const size_t index = raw_level->size - i - 1;
+           const int8_t digit_value = *array_get(raw_level, index) - 48;
+           if (0 <= digit_value && digit_value <= 9) {
+-            id.level += digit_value * multiplier;
+-            multiplier *= 10;
++            // Only the low 9 digits fit an int32; saturate past that
++            // instead of overflowing (signed overflow is UB).
++            if (i < 9) {
++              id.level += digit_value * multiplier;
++              multiplier *= 10;
++            } else if (digit_value != 0) {
++              saturated = true;
++            }
+           } else {
+             id.type = ProofStepIdType_NONE;
+             id.level = -1;
++            saturated = false;
+             break;
+           }
+         }
++        if (saturated) {
++          id.level = 999999999;
++        }
+       }
+ 
+       return id;
+@@ -414,7 +429,11 @@
+     switch (state) {
+       case LexState_CONSUME_LEADING_SPACE:
+         if (iswspace(lookahead)) SKIP(LexState_CONSUME_LEADING_SPACE);
+-        *lexeme_start_col = lexer->get_column(lexer);
++        {
++          // column_index is int16; saturate rather than wrap on long lines.
++          const uint32_t col = lexer->get_column(lexer);
++          *lexeme_start_col = col > INT16_MAX ? INT16_MAX : (column_index)col;
++        }
+         lexer->mark_end(lexer);
+         if (eof) ADVANCE(LexState_END_OF_FILE);
+         if ('/' == lookahead) ADVANCE(LexState_FORWARD_SLASH);
+@@ -1839,9 +1858,8 @@
+     static bool nested_scanner_state_fits(
+       const struct NestedScanner* const this
+     ) {
+-      // The element-count checks come first so the int16 nest_address casts
+-      // in scanner_try_serialize can't wrap; each element is >= 1 byte, so
+-      // a count over the buffer size can never fit anyway.
++      // The element-count checks are a cheap early out: each element is
++      // >= 1 byte, so a count over the buffer size can never fit anyway.
+       const struct Scanner* const current = &this->current_context;
+       if (current->jlists.size > TREE_SITTER_SERIALIZATION_BUFFER_SIZE ||
+           current->proofs.size > TREE_SITTER_SERIALIZATION_BUFFER_SIZE ||
+diff --git a/langs/group-rowan/cobol/def/grammar/scanner.c b/langs/group-rowan/cobol/def/grammar/scanner.c
+index ac84323..362b42e 100644
+--- a/langs/group-rowan/cobol/def/grammar/scanner.c
++++ b/langs/group-rowan/cobol/def/grammar/scanner.c
+@@ -69,17 +69,20 @@ static bool start_with_word( TSLexer *lexer, char *words[], int number_of_words)
+         // If the head of the line matches any of specified keywords, return true;
+         char c = lexer->lookahead;
+         for(int i=0; i<number_of_words; ++i) {
+-            if(*(keyword_pointer[i]) == 0 && continue_check[i]) {
++            if(continue_check[i] && *(keyword_pointer[i]) == 0) {
+                 return true;
+             }
+         }
+ 
+-        // matching keywords
++        // matching keywords. A keyword that has stopped matching is never
++        // read or advanced again: shorter keywords would otherwise walk
++        // their pointer past the terminating NUL as the line goes on.
+         for(int i=0; i<number_of_words; ++i) {
+-            char k = *(keyword_pointer[i]);
+-            if(continue_check[i]) {
+-                continue_check[i] = c == towupper(k) || c == towlower(k);
++            if(!continue_check[i]) {
++                continue;
+             }
++            char k = *(keyword_pointer[i]);
++            continue_check[i] = c == towupper(k) || c == towlower(k);
+             (keyword_pointer[i])++;
+         }
+ 
+@@ -170,7 +173,8 @@ bool tree_sitter_cobol_external_scanner_scan(void *payload, TSLexer *lexer,
+     }
+ 
+     if(valid_symbols[LINE_PREFIX_COMMENT] && lexer->get_column(lexer) <= 5) {
+-        while(lexer->get_column(lexer) <= 5) {
++        // advance() is a no-op at EOF, so stop there or this never ends.
++        while(lexer->get_column(lexer) <= 5 && !lexer->eof(lexer)) {
+             lexer->advance(lexer, true);
+         }
+         lexer->result_symbol = LINE_PREFIX_COMMENT;
+diff --git a/langs/group-sage/fsharp/def/grammar/common/scanner.h b/langs/group-sage/fsharp/def/grammar/common/scanner.h
+index 90d17c4..dd05b53 100644
+--- a/langs/group-sage/fsharp/def/grammar/common/scanner.h
++++ b/langs/group-sage/fsharp/def/grammar/common/scanner.h
+@@ -130,6 +130,29 @@ static inline bool is_bracket_end(TSLexer *lexer) {
+   }
+ }
+ 
++// Indents are columns, so each is stored in full: in one byte, a block opened
++// at column 256 or beyond restored as column mod 256, and later lines were
++// compared against the wrong indent.
++#define SERIALIZED_INDENT_SIZE sizeof(uint16_t)
++
++// The number of bytes serialize writes: the preprocessor count and entries,
++// then each indent above the base 0.
++static inline size_t serialized_size(const Scanner *scanner) {
++  size_t indent_count = scanner->indents.size > 0 ? scanner->indents.size - 1 : 0;
++  return 1 + (scanner->preprocessor_indents.size + indent_count) * SERIALIZED_INDENT_SIZE;
++}
++
++// Whether the state still serializes with one more indent or preprocessor
++// entry. The preprocessor count is stored in one byte. An entry pushed but not
++// serialized is gone by the next token, and the dedents after it would close
++// the wrong blocks, so the scanner declines to open one that wouldn't fit.
++static inline bool entry_fits(const Scanner *scanner, bool preprocessor) {
++  if (preprocessor && scanner->preprocessor_indents.size >= UINT8_MAX) {
++    return false;
++  }
++  return serialized_size(scanner) + SERIALIZED_INDENT_SIZE <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
++}
++
+ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+   if (valid_symbols[ERROR_SENTINEL]) {
+     if (scanner->indents.size > 1) {
+@@ -289,6 +312,9 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+           } else {
+             if (scanner->indents.size > 0) {
+               if (valid_symbols[PREPROC_IF]) {
++                if (!entry_fits(scanner, true)) {
++                  return false;
++                }
+                 uint16_t current_indent_length = *array_back(&scanner->indents);
+                 array_push(&scanner->preprocessor_indents,
+                            current_indent_length);
+@@ -390,6 +416,14 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     }
+   }
+ 
++  // The indent stack holds 16-bit columns. Saturate, so this column is pushed
++  // and compared in the same units: wrapping recorded a block opened past
++  // column 65535 as a small column, and the lines after it got the wrong
++  // DEDENTs. (Columns from 65535 on still compare equal.)
++  if (indent_length > UINT16_MAX) {
++    indent_length = UINT16_MAX;
++  }
++
+   if (found_end_of_line && valid_symbols[NEWLINE_NO_ALIGNED] &&
+       !found_start_of_infix_op && !found_preprocessor_end) {
+     lexer->result_symbol = NEWLINE_NO_ALIGNED;
+@@ -422,7 +456,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+             lexer->mark_end(lexer);
+             lexer->result_symbol = THEN;
+             return true;
+-          } else {
++          } else if (scanner->indents.size > 0) {
+             array_pop(&scanner->indents);
+             lexer->result_symbol = DEDENT;
+             return true;
+@@ -445,7 +479,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+             lexer->mark_end(lexer);
+             lexer->result_symbol = AND;
+             return true;
+-          } else {
++          } else if (scanner->indents.size > 0) {
+             array_pop(&scanner->indents);
+             lexer->result_symbol = DEDENT;
+             return true;
+@@ -470,7 +504,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+               lexer->mark_end(lexer);
+               lexer->result_symbol = WITH;
+               return true;
+-            } else {
++            } else if (scanner->indents.size > 0) {
+               array_pop(&scanner->indents);
+               lexer->result_symbol = DEDENT;
+               return true;
+@@ -522,7 +556,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+               lexer->result_symbol = ELSE;
+               return true;
+             }
+-          } else {
++          } else if (scanner->indents.size > 0) {
+             array_pop(&scanner->indents);
+             lexer->result_symbol = DEDENT;
+             return true;
+@@ -544,7 +578,7 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+               lexer->result_symbol = ELIF;
+               return true;
+             }
+-          } else {
++          } else if (scanner->indents.size > 0) {
+             array_pop(&scanner->indents);
+             lexer->result_symbol = DEDENT;
+             return true;
+@@ -618,6 +652,9 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+   }
+ 
+   if (valid_symbols[INDENT] && !found_bracket_end && !found_preprocessor_end) {
++    if (!entry_fits(scanner, false)) {
++      return false;
++    }
+     array_push(&scanner->indents, indent_length);
+     lexer->result_symbol = INDENT;
+     return true;
+@@ -702,25 +739,28 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+ static unsigned serialize(Scanner *scanner, char *buffer) {
+   size_t size = 0;
+ 
++  // Write all of the state or none of it: a truncated stack would restore
++  // with its deepest entries silently gone. entry_fits keeps the scanner from
++  // getting here; this is the backstop.
+   size_t preprocessor_count = scanner->preprocessor_indents.size;
+-  if (preprocessor_count > UINT8_MAX) {
+-    preprocessor_count = UINT8_MAX;
++  if (preprocessor_count > UINT8_MAX ||
++      serialized_size(scanner) > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
++    return 0;
+   }
+ 
+-  buffer[size++] = (char)scanner->preprocessor_indents.size;
++  buffer[size++] = (char)preprocessor_count;
+ 
+-  for (size_t iter = 0; iter < preprocessor_count &&
+-                        size < TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
+-       iter++) {
+-    char e = *array_get(&scanner->preprocessor_indents, iter);
+-    buffer[size++] = e;
++  if (preprocessor_count > 0) {
++    memcpy(&buffer[size], scanner->preprocessor_indents.contents,
++           preprocessor_count * SERIALIZED_INDENT_SIZE);
++    size += preprocessor_count * SERIALIZED_INDENT_SIZE;
+   }
+ 
+-  uint32_t iter = 1;
+-  for (; iter < scanner->indents.size &&
+-         size < TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
+-       ++iter) {
+-    buffer[size++] = (char)*array_get(&scanner->indents, iter);
++  if (scanner->indents.size > 1) {
++    size_t indent_count = scanner->indents.size - 1;
++    memcpy(&buffer[size], &scanner->indents.contents[1],
++           indent_count * SERIALIZED_INDENT_SIZE);
++    size += indent_count * SERIALIZED_INDENT_SIZE;
+   }
+ 
+   return size;
+@@ -735,12 +775,19 @@ static void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
+     size_t size = 0;
+     size_t preprocessor_count = (uint8_t)buffer[size++];
+ 
+-    for (; size <= preprocessor_count; size++) {
+-      array_push(&scanner->preprocessor_indents, (unsigned char)buffer[size]);
++    for (size_t iter = 0;
++         iter < preprocessor_count && size + SERIALIZED_INDENT_SIZE <= length;
++         iter++, size += SERIALIZED_INDENT_SIZE) {
++      uint16_t indent;
++      memcpy(&indent, &buffer[size], SERIALIZED_INDENT_SIZE);
++      array_push(&scanner->preprocessor_indents, indent);
+     }
+ 
+-    for (; size < length; size++) {
+-      array_push(&scanner->indents, (unsigned char)buffer[size]);
++    for (; size + SERIALIZED_INDENT_SIZE <= length;
++         size += SERIALIZED_INDENT_SIZE) {
++      uint16_t indent;
++      memcpy(&indent, &buffer[size], SERIALIZED_INDENT_SIZE);
++      array_push(&scanner->indents, indent);
+     }
+ 
+     assert(size == length);
+-- 
+2.50.1
+

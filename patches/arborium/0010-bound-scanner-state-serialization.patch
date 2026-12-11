@@ -1,0 +1,1001 @@
+From aaed1e2a85d0471071f7aa163a8796919f7e765e Mon Sep 17 00:00:00 2001
+From: Will Nelson <will.nelson@discordapp.com>
+Date: Fri, 11 Dec 2026 16:54:40 +0000
+Subject: [PATCH] Bound scanner state serialization to tree-sitter's 1024-byte
+ buffer
+
+tree-sitter serializes external scanner state into a fixed
+TREE_SITTER_SERIALIZATION_BUFFER_SIZE (1024) byte buffer, Lexer.debug_buffer,
+which sits inside the TSParser struct. Several scanners can be driven past
+it by nesting or long delimiters in the input, overwriting the parser
+fields that follow. The host is built with NDEBUG, so tree-sitter's
+`length <= 1024` assert is compiled out and nothing catches it.
+
+Serialize overflows (each reproduced with a native harness that serializes
+into a guarded buffer):
+
+markdown: open-block stack, 4 bytes per block, no bound. 255 nested `>`
+          or `-` on one line writes 1025 bytes. push_block refuses a
+          block past the 254 that fit, and its callers decline the token
+          that would open it, so the stack the scanner works on is
+          always one it can restore and the parser never has an open
+          block the scanner isn't tracking (emitting the start token
+          without pushing left a later BLOCK_CLOSE matched against the
+          wrong block). The paragraph-interrupt lookahead runs the
+          same scan with `simulate` set and gets the same answer: when
+          only the real scan checked, the lookahead ended a paragraph
+          for a block start that was then declined. The lookahead runs
+          before the blocks the new line didn't match are closed, so it
+          counts only the matched ones (otherwise a list item on a lazy
+          line under 254 quotes was declined). pop_block no longer
+          underflows on an empty stack.
+perl:     quote stack, 12 bytes per quote, capped only at 255. 83 nested
+          `qq{${\ ` writes 1036 bytes. Cap at what fits next to the fixed
+          fields (82), and decline the token that would open an 83rd
+          quote: a quote pushed but not serialized is gone by the next
+          token, and the scanner then closes the wrong one.
+tlaplus:  junction lists, proof levels and PlusCal contexts, no bound.
+          About 340 `/\` on one line writes 1026 bytes. Size the state
+          (the dry-run serializer already exists) after each scan and
+          decline the token if it doesn't fit; see below.
+typst:    indentation and container stacks, no bound. 253 `[` writes 1028
+          bytes. Same approach. vec_u32_pop also read one past the end
+          (`vec[len--]`), so it's now `vec[--len]` (the result is unused).
+yaml:     indent loop checked `size < 1024` and then wrote 4 bytes. `- `
+          repeated 254 times writes 1026 bytes. Bound the loop; see
+          below for the indents that don't fit.
+python:   indent loop checked `size < 1024` and then wrote 2 bytes. 512
+          nested blocks with an odd number of open strings writes 1025.
+          Bound the loop; see below for the indents that don't fit.
+ruby:     heredoc check reserved 2 header bytes but wrote 4, so 1025 is
+          reachable. The word length is also stored in one byte, so a
+          256+ character heredoc word desynced deserialize, which then
+          aborted on an assert (or read past the state without asserts).
+          Decline to start a heredoc whose word exceeds 255 or doesn't
+          fit, so the state stays serializable; returning 0 from
+          serialize instead would drop every open literal and heredoc.
+          Literals need the same check: 4 heredocs that fit followed by
+          30 nested `"#{` in the same call grew the state past 1024
+          after the heredocs were admitted, serialize returned 0, and
+          the heredoc bodies were highlighted as code. Decline a
+          literal that wouldn't fit too. (serialize still returns 0 as
+          a backstop.) A literal's nesting depth, an int32 the input
+          drives with nested open delimiters, was stored in one byte:
+          `%(` with 256 nested parens before a `#{}` restored as depth
+          0 and the string ended early. Store all four bytes (8 per
+          literal instead of 5).
+
+tlaplus, typst and idris push state from many places, so they decline in
+one: the scan entry point returns false when the state the scan left
+doesn't serialize. tree-sitter restores the scanner from the last accepted
+token before every scan, so a declined token's state changes are discarded
+and the scanner only ever holds state it can restore. Bounding only
+serialize is not enough for them: returning 0 resets the scanner
+mid-document, e.g. a TLA+ PlusCal block forgets its enclosing context and
+PCAL_END can never be emitted (after 400 `/\` the next definition was
+highlighted as a bare reference). The serialize bounds stay as backstops.
+
+yaml and python deliberately keep truncating instead: serialize drops the
+indents that don't fit (past ~253 and ~510 levels). The scanner then
+behaves as if its stack stopped there, so deeper blocks are opened in the
+parser but not tracked, and the tree is too shallow past that depth, but
+the tokens after it are unchanged and highlighting carries on. Declining
+was tried and measured worse for both: in yaml nothing else can start the
+declined collection and the rest of the document lost its highlighting;
+in python the declined block becomes a syntax error and error recovery
+mis-highlights around it.
+
+Related memory bugs found in the same audit:
+
+idris:  serialize copied `len` bytes of a uint32_t array, and deserialize
+        read the count as a signed char. 128+ nested layouts sign-extended
+        the count into a ~4 GB reserve and memcpy (heap overflow under
+        ASan). Store whole elements, read the count unsigned, and cap the
+        count at 255: the scanner declines the token that would open
+        layout 256 (see above). deserialize now clears both stacks for an
+        empty state instead of keeping whatever the previous scan left.
+agda:   when the indent stack was too deep to serialize, deserialize got
+        length 0 with a non-NULL buffer, skipped restoring the base
+        indent, and the next VEC_BACK read before the vector (SEGV
+        natively). Always restore the base indent. The stack no longer
+        gets that deep: serialize returning 0 forgot every open layout,
+        so the scanner declines the INDENT past the 511 that fit. The
+        queued dedent count was stored in one byte, so one line closing
+        300 layouts restored as 44 queued dedents and the rest stayed
+        open; it now takes two.
+kotlin: 1024 nested `"${` reached abort(), which traps the whole wasm
+        highlighter. Decline the token instead, before consuming the
+        quote, so the scanners tried next can't emit a token that
+        swallows it.
+swift:  create() allocated calloc(0, ...) and then used it as a 4-byte
+        struct.
+---
+ langs/group-bark/kotlin/def/grammar/scanner.c | 12 ++-
+ langs/group-fern/agda/def/grammar/scanner.c   | 46 +++++++--
+ langs/group-fern/idris/def/grammar/scanner.c  | 56 +++++++----
+ langs/group-hazel/perl/def/grammar/scanner.c  | 31 ++++--
+ .../group-hazel/python/def/grammar/scanner.c  | 13 ++-
+ langs/group-hazel/ruby/def/grammar/scanner.c  | 59 ++++++++++-
+ langs/group-maple/yaml/def/grammar/scanner.c  | 13 ++-
+ .../group-moss/tlaplus/def/grammar/scanner.c  | 45 ++++++++-
+ langs/group-pine/swift/def/grammar/scanner.c  |  2 +-
+ .../markdown/def/grammar/scanner.c            | 98 +++++++++++++------
+ .../group-willow/typst/def/grammar/scanner.c  | 37 ++++++-
+ 11 files changed, 335 insertions(+), 77 deletions(-)
+
+diff --git a/langs/group-bark/kotlin/def/grammar/scanner.c b/langs/group-bark/kotlin/def/grammar/scanner.c
+index 65539a5..33e4cff 100644
+--- a/langs/group-bark/kotlin/def/grammar/scanner.c
++++ b/langs/group-bark/kotlin/def/grammar/scanner.c
+@@ -45,8 +45,13 @@ typedef char Delimiter;
+ // We use a stack to keep track of the string delimiters.
+ typedef Array(Delimiter) Stack;
+ 
++// The stack is serialized one byte per delimiter, so it can't grow past the
++// serialization buffer. `scan_string_start` checks this before it calls.
++static inline bool stack_is_full(const Stack *stack) {
++  return stack->size >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
++}
++
+ static inline void stack_push(Stack *stack, char chr, bool triple) {
+-  if (stack->size >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) abort();
+   array_push(stack, (Delimiter)(triple ? (chr + 1) : chr));
+ }
+ 
+@@ -63,6 +68,11 @@ static inline void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
+ 
+ static bool scan_string_start(TSLexer *lexer, Stack *stack) {
+   if (lexer->lookahead != '"') return false;
++  // Decline the token once the stack can no longer be serialized, instead of
++  // aborting: `"${` nesting is input-controlled, and abort() would kill the
++  // whole highlighter. Decline before consuming the quote, so the scanners
++  // tried after this one still start at it.
++  if (stack_is_full(stack)) return false;
+   advance(lexer);
+   lexer->mark_end(lexer);
+   for (unsigned count = 1; count < DELIMITER_LENGTH; ++count) {
+diff --git a/langs/group-fern/agda/def/grammar/scanner.c b/langs/group-fern/agda/def/grammar/scanner.c
+index 904e183..2e9b76e 100644
+--- a/langs/group-fern/agda/def/grammar/scanner.c
++++ b/langs/group-fern/agda/def/grammar/scanner.c
+@@ -137,6 +137,19 @@ typedef struct {
+     token_queue tokens;
+ } Scanner;
+ 
++// The most indents `serialize` can store after the 2-byte dedent count.
++// Layout nesting is unbounded, but a stack that can't be serialized makes
++// serialize return 0, which resets the scanner: it forgets every open layout
++// mid-document. So the scanner declines the INDENT that would not fit, and
++// only ever holds a stack it can restore.
++#define MAX_INDENTS \
++    ((TREE_SITTER_SERIALIZATION_BUFFER_SIZE - sizeof(uint16_t)) /                  \
++     sizeof(uint16_t))
++
++static inline bool can_indent(const Scanner *scanner, const bool *valid_symbols) {
++    return valid_symbols[INDENT] && scanner->indents.len < MAX_INDENTS;
++}
++
+ static inline void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
+ 
+ static inline void skip(TSLexer *lexer) { lexer->advance(lexer, true); }
+@@ -182,7 +195,7 @@ bool tree_sitter_agda_external_scanner_scan(void *payload, TSLexer *lexer,
+                 if (!next_token_is_comment) {
+                     if (skipped_newline) {
+                         if (indent) {
+-                            if (valid_symbols[INDENT]) {
++                            if (can_indent(scanner, valid_symbols)) {
+                                 VEC_PUSH(scanner->indents, indent_length);
+                                 QUEUE_PUSH(scanner->tokens, INDENT);
+                             }
+@@ -197,7 +210,7 @@ bool tree_sitter_agda_external_scanner_scan(void *payload, TSLexer *lexer,
+                         }
+                     } else {
+                         if (indent) {
+-                            if (valid_symbols[INDENT]) {
++                            if (can_indent(scanner, valid_symbols)) {
+                                 VEC_PUSH(scanner->indents, indent_length);
+                                 QUEUE_PUSH(scanner->tokens, INDENT);
+                             }
+@@ -233,14 +246,19 @@ unsigned tree_sitter_agda_external_scanner_serialize(void *payload,
+                                                      char *buffer) {
+     Scanner *scanner = (Scanner *)payload;
+ 
+-    if (scanner->indents.len * sizeof(uint16_t) + 1 >
+-        TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
++    // Backstop: the scanner declines the INDENT that would not fit.
++    if (scanner->indents.len > MAX_INDENTS) {
+         return 0;
+     }
+ 
+     unsigned size = 0;
+ 
+-    buffer[size++] = (char)scanner->queued_dedent_count;
++    // One newline can close every open layout, so the count needs two bytes
++    // (it is at most MAX_INDENTS): in one, 300 queued dedents restored as 44
++    // and the other layouts were never closed.
++    uint16_t queued_dedent_count = (uint16_t)scanner->queued_dedent_count;
++    memcpy(&buffer[size], &queued_dedent_count, sizeof(uint16_t));
++    size += sizeof(uint16_t);
+ 
+     memcpy(&buffer[size], scanner->indents.data,
+            scanner->indents.len * sizeof(uint16_t));
+@@ -258,15 +276,23 @@ void tree_sitter_agda_external_scanner_deserialize(void *payload,
+     VEC_CLEAR(scanner->indents);
+ 
+     if (length == 0) {
+-        if (buffer == NULL) {
+-            VEC_PUSH(scanner->indents, 0);
+-        }
++        // Always restore the base indent: serialize returns 0 for a stack
++        // too deep to fit, and the parser then passes a non-NULL buffer with
++        // length 0. Without the base, VEC_BACK reads before the vector.
++        VEC_PUSH(scanner->indents, 0);
++        return;
++    }
++
++    if (length < sizeof(uint16_t)) {
++        VEC_PUSH(scanner->indents, 0);
+         return;
+     }
+ 
+-    scanner->queued_dedent_count = (uint8_t)buffer[0];
++    uint16_t queued_dedent_count;
++    memcpy(&queued_dedent_count, buffer, sizeof(uint16_t));
++    scanner->queued_dedent_count = queued_dedent_count;
+ 
+-    unsigned size = 1;
++    unsigned size = sizeof(uint16_t);
+ 
+     if (length > size) {
+         VEC_GROW(scanner->indents,
+diff --git a/langs/group-fern/idris/def/grammar/scanner.c b/langs/group-fern/idris/def/grammar/scanner.c
+index 150cda7..dfef8ba 100644
+--- a/langs/group-fern/idris/def/grammar/scanner.c
++++ b/langs/group-fern/idris/def/grammar/scanner.c
+@@ -1529,6 +1529,16 @@ void *tree_sitter_idris_external_scanner_create() {
+   return res;
+ }
+ 
++/**
++ * Whether `serialize` can write the whole state: each stack's count is stored in one byte, and every element is a
++ * uint32_t in tree-sitter's fixed-size buffer.
++ */
++static bool state_fits(const Payload *payload) {
++  if (payload->indents.size > UINT8_MAX || payload->raw_string_sharp_counts.size > UINT8_MAX) return false;
++  size_t elements = (size_t)payload->indents.size + payload->raw_string_sharp_counts.size;
++  return 2 + elements * sizeof(uint32_t) <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
++}
++
+ /**
+  * Main logic entry point.
+  */
+@@ -1542,7 +1552,10 @@ bool tree_sitter_idris_external_scanner_scan(Payload *payload, TSLexer *lexer, c
+   debug_state(&state);
+   if (state.needs_free) free(state.marked_by);
+ #endif
+-  return eval(scan_all, &state);
++  // Decline a token whose state wouldn't serialize (layouts ~255 deep). `serialize` returns 0 for such a state, which
++  // would reset the scanner mid-document and forget every open layout. The state is restored from the last accepted
++  // token before every scan, so declining here leaves nothing behind.
++  return eval(scan_all, &state) && state_fits(payload);
+ }
+ 
+ /**
+@@ -1553,18 +1566,20 @@ bool tree_sitter_idris_external_scanner_scan(Payload *payload, TSLexer *lexer, c
+ unsigned tree_sitter_idris_external_scanner_serialize(Payload *payload, char *buffer) {
+   unsigned size = 0;
+   {
++    // The count is stored in one byte, and every element is a uint32_t.
+     unsigned len = payload->indents.size;
+-    if (size + 1 + len > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) return 0;
+-    buffer[size++] = len;
+-    memcpy(&buffer[size], payload->indents.contents, len);
+-    size += len;
++    if (len > UINT8_MAX || size + 1 + len * sizeof(uint32_t) > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) return 0;
++    buffer[size++] = (char)len;
++    if (len > 0) memcpy(&buffer[size], payload->indents.contents, len * sizeof(uint32_t));
++    size += len * sizeof(uint32_t);
+   }
+   {
++    // The count is stored in one byte, and every element is a uint32_t.
+     unsigned len = payload->raw_string_sharp_counts.size;
+-    if (size + 1 + len > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) return 0;
+-    buffer[size++] = len;
+-    memcpy(&buffer[size], payload->raw_string_sharp_counts.contents, len);
+-    size += len;
++    if (len > UINT8_MAX || size + 1 + len * sizeof(uint32_t) > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) return 0;
++    buffer[size++] = (char)len;
++    if (len > 0) memcpy(&buffer[size], payload->raw_string_sharp_counts.contents, len * sizeof(uint32_t));
++    size += len * sizeof(uint32_t);
+   }
+   return size;
+ }
+@@ -1575,26 +1590,33 @@ unsigned tree_sitter_idris_external_scanner_serialize(Payload *payload, char *bu
+  * (e.g. when doing incremental parsing).
+  */
+ void tree_sitter_idris_external_scanner_deserialize(Payload *payload, char *buffer, unsigned length) {
++  // An empty state means empty stacks: serialize returns 0 for stacks too
++  // deep to fit, and keeping the previous scan's stacks instead would carry
++  // one parse branch's layouts into another.
++  payload->indents.size = 0;
++  payload->raw_string_sharp_counts.size = 0;
+   if(length == 0) return;
+ 
+   unsigned size = 0;
+   {
+-    unsigned len = buffer[size++];
++    // Unsigned: `char` is signed on most targets, so a count of 128+ would
++    // otherwise sign-extend into a ~4 GB reserve + memcpy.
++    unsigned len = (uint8_t)buffer[size++];
+     if (len > 0) {
+       array_reserve(&payload->indents, len);
+-      memcpy(payload->indents.contents, &buffer[size], len);
+-      payload->indents.size = len;
++      memcpy(payload->indents.contents, &buffer[size], len * sizeof(uint32_t));
+     }
+-    size += len;
++    payload->indents.size = len;
++    size += len * sizeof(uint32_t);
+   }
+   {
+-    unsigned len = buffer[size++];
++    unsigned len = (uint8_t)buffer[size++];
+     if (len > 0) {
+       array_reserve(&payload->raw_string_sharp_counts, len);
+-      memcpy(payload->raw_string_sharp_counts.contents, &buffer[size], len);
+-     payload->raw_string_sharp_counts.size = len;
++      memcpy(payload->raw_string_sharp_counts.contents, &buffer[size], len * sizeof(uint32_t));
+     }
+-    size += len;
++    payload->raw_string_sharp_counts.size = len;
++    size += len * sizeof(uint32_t);
+   }
+   assert(size == length);
+ }
+diff --git a/langs/group-hazel/perl/def/grammar/scanner.c b/langs/group-hazel/perl/def/grammar/scanner.c
+index bb90ebc..2f47cd6 100644
+--- a/langs/group-hazel/perl/def/grammar/scanner.c
++++ b/langs/group-hazel/perl/def/grammar/scanner.c
+@@ -129,7 +129,17 @@ typedef struct {
+   TSPString heredoc_delim;
+ } LexerState;
+ 
+-static void lexerstate_push_quote(LexerState *state, int32_t opener) {
++// The most quotes `serialize` can store next to its fixed-size fields in
++// tree-sitter's TREE_SITTER_SERIALIZATION_BUFFER_SIZE buffer.
++#define TSP_MAX_QUOTES \
++  ((TREE_SITTER_SERIALIZATION_BUFFER_SIZE - 1 - 3 - sizeof(TSPString)) / sizeof(TSPQuote))
++
++// Returns false, pushing nothing, once the stack is as deep as can be
++// serialized. Quote nesting (`qq{${\ qq{...`) is unbounded, and a quote that
++// was pushed but not serialized would vanish before the next token, leaving
++// the scanner closing the wrong quote. The caller declines its token.
++static bool lexerstate_push_quote(LexerState *state, int32_t opener) {
++  if (state->quotes.size >= TSP_MAX_QUOTES) return false;
+   TSPQuote q = tspquote_new();
+   // if it's not a paired delim, we get a 0 here
+   int32_t closer = close_for_open(opener);
+@@ -137,6 +147,7 @@ static void lexerstate_push_quote(LexerState *state, int32_t opener) {
+   q.open = closer ? opener : 0;
+   q.count = 0;
+   array_push(&state->quotes, q);
++  return true;
+ }
+ 
+ // consider `qq( hi ${\q(there)} $sner )`; we MUST start our check from the END of the
+@@ -312,8 +323,10 @@ unsigned int tree_sitter_perl_external_scanner_serialize(void *payload, char *bu
+ 
+   // Serialize the quotes array
+   size_t quote_count = state->quotes.size;
+-  if (quote_count > UINT8_MAX) {
+-    quote_count = UINT8_MAX;
++  // lexerstate_push_quote keeps the stack within TSP_MAX_QUOTES; clamp anyway
++  // so this can never write past tree-sitter's fixed-size buffer.
++  if (quote_count > TSP_MAX_QUOTES) {
++    quote_count = TSP_MAX_QUOTES;
+   }
+   buffer[size++] = (char)quote_count;
+ 
+@@ -530,7 +543,7 @@ bool tree_sitter_perl_external_scanner_scan(void *payload, TSLexer *lexer,
+           // if ident chars took us until the closing `>` then we're readline FILEHANDLE
+           if (c == '>') TOKEN(TOKEN_OPEN_READLINE_BRACKET);
+           // otherwise we're a fileglob operator, and we set up our string parse + be excellent
+-          lexerstate_push_quote(state, '<');
++          if (!lexerstate_push_quote(state, '<')) return false;
+           TOKEN(TOKEN_OPEN_FILEGLOB_BRACKET);
+       }
+ 
+@@ -561,7 +574,7 @@ bool tree_sitter_perl_external_scanner_scan(void *payload, TSLexer *lexer,
+     MARK_END;
+ 
+     if (c != '/') {
+-      lexerstate_push_quote(state, '/');
++      if (!lexerstate_push_quote(state, '/')) return false;
+       TOKEN(TOKEN_SEARCH_SLASH);
+     }
+     /* if we didn't get a search-slash, we fall back to the main parser */
+@@ -569,17 +582,17 @@ bool tree_sitter_perl_external_scanner_scan(void *payload, TSLexer *lexer,
+   }
+   if (valid_symbols[TOKEN_APOSTROPHE] && c == '\'') {
+     ADVANCE_C;
+-    lexerstate_push_quote(state, '\'');
++    if (!lexerstate_push_quote(state, '\'')) return false;
+     TOKEN(TOKEN_APOSTROPHE);
+   }
+   if (valid_symbols[TOKEN_DOUBLE_QUOTE] && c == '"') {
+     ADVANCE_C;
+-    lexerstate_push_quote(state, '"');
++    if (!lexerstate_push_quote(state, '"')) return false;
+     TOKEN(TOKEN_DOUBLE_QUOTE);
+   }
+   if (valid_symbols[TOKEN_BACKTICK] && c == '`') {
+     ADVANCE_C;
+-    lexerstate_push_quote(state, '`');
++    if (!lexerstate_push_quote(state, '`')) return false;
+     TOKEN(TOKEN_BACKTICK);
+   }
+ 
+@@ -724,7 +737,7 @@ bool tree_sitter_perl_external_scanner_scan(void *payload, TSLexer *lexer,
+     }
+     MARK_END;
+ 
+-    lexerstate_push_quote(state, delim);
++    if (!lexerstate_push_quote(state, delim)) return false;
+     // TODO - fill in this debug print here?
+     // DEBUG("Generic QSTRING open='%c' close='%c'\n", state->delim_open,
+     // state->delim_close);
+diff --git a/langs/group-hazel/python/def/grammar/scanner.c b/langs/group-hazel/python/def/grammar/scanner.c
+index 1fc77cd..c35407d 100644
+--- a/langs/group-hazel/python/def/grammar/scanner.c
++++ b/langs/group-hazel/python/def/grammar/scanner.c
+@@ -380,7 +380,18 @@ unsigned tree_sitter_python_external_scanner_serialize(void *payload, char *buff
+     size += delimiter_count;
+ 
+     uint32_t iter = 1;
+-    for (; iter < scanner->indents.size && size < TREE_SITTER_SERIALIZATION_BUFFER_SIZE; ++iter) {
++    // Each indent takes 2 bytes; check room for both before writing so an odd
++    // delimiter count can't push the second byte past the buffer.
++    //
++    // Indents that don't fit (past ~510 nested blocks) are dropped on purpose.
++    // The scanner is restored from this state before every scan, so it
++    // consistently behaves as if the stack stopped there: deeper blocks still
++    // get their INDENT but aren't tracked, and dedenting out of them yields
++    // fewer DEDENTs. The tree is too shallow past that depth, but the tokens
++    // are the same, so highlighting is unaffected. Declining the INDENT that
++    // doesn't fit was measured to be worse: its block becomes a syntax error,
++    // and error recovery mis-highlights the statements around it.
++    for (; iter < scanner->indents.size && size + 2 <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE; ++iter) {
+         uint16_t indent_value = *array_get(&scanner->indents, iter);
+         buffer[size++] = (char)(indent_value & 0xFF);
+         buffer[size++] = (char)((indent_value >> 8) & 0xFF);
+diff --git a/langs/group-hazel/ruby/def/grammar/scanner.c b/langs/group-hazel/ruby/def/grammar/scanner.c
+index 5fb4f97..c3d926f 100644
+--- a/langs/group-hazel/ruby/def/grammar/scanner.c
++++ b/langs/group-hazel/ruby/def/grammar/scanner.c
+@@ -87,10 +87,16 @@ static inline void reset(Scanner *scanner) {
+     array_delete(&scanner->open_heredocs);
+ }
+ 
++// Bytes `serialize` writes per literal: type, both delimiters and the
++// interpolation flag in one byte each, and the nesting depth in four. The
++// depth counts nested open delimiters, which the input controls (`%(((...`),
++// so one byte would restore 256 as 0 and end the literal early.
++#define LITERAL_SERIALIZED_SIZE (4 + sizeof(int32_t))
++
+ static inline unsigned serialize(Scanner *scanner, char *buffer) {
+     unsigned size = 0;
+ 
+-    if (scanner->literal_stack.size * 5 + 2 >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
++    if (scanner->literal_stack.size * LITERAL_SERIALIZED_SIZE + 2 >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
+         return 0;
+     }
+ 
+@@ -100,14 +106,18 @@ static inline unsigned serialize(Scanner *scanner, char *buffer) {
+         buffer[size++] = literal->type;
+         buffer[size++] = (char)literal->open_delimiter;
+         buffer[size++] = (char)literal->close_delimiter;
+-        buffer[size++] = (char)literal->nesting_depth;
++        memcpy(&buffer[size], &literal->nesting_depth, sizeof(int32_t));
++        size += sizeof(int32_t);
+         buffer[size++] = (char)literal->allows_interpolation;
+     }
+ 
+     buffer[size++] = (char)scanner->open_heredocs.size;
+     for (uint32_t i = 0; i < scanner->open_heredocs.size; i++) {
+         Heredoc *heredoc = array_get(&scanner->open_heredocs, i);
+-        if (size + 2 + heredoc->word.size >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
++        // 4 header bytes + the word must fit, and the word length is stored
++        // in one byte, so a longer word can't round-trip through deserialize.
++        if (heredoc->word.size > UINT8_MAX ||
++            size + 4 + heredoc->word.size > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
+             return 0;
+         }
+         buffer[size++] = (char)heredoc->end_word_indentation_allowed;
+@@ -121,6 +131,35 @@ static inline unsigned serialize(Scanner *scanner, char *buffer) {
+     return size;
+ }
+ 
++// The number of bytes `serialize` writes for the current state.
++static inline size_t serialized_size(const Scanner *scanner) {
++    size_t size = 1 + (size_t)scanner->literal_stack.size * LITERAL_SERIALIZED_SIZE + 1;
++    for (uint32_t i = 0; i < scanner->open_heredocs.size; i++) {
++        size += 4 + scanner->open_heredocs.contents[i].word.size;
++    }
++    return size;
++}
++
++// Anything that makes `serialize` return 0 drops every open literal and
++// heredoc, so the scanner declines to open a literal or heredoc that wouldn't
++// fit instead. Both checks are needed: literals opened after a heredoc (e.g.
++// nested interpolated strings in the same call) grow the state too.
++
++// Whether the state would still serialize with a heredoc for `word` added.
++// The word's length is stored in one byte, so a longer word can't round-trip.
++static inline bool heredoc_fits(const Scanner *scanner, const String *word) {
++    if (word->size > UINT8_MAX || scanner->open_heredocs.size >= UINT8_MAX) {
++        return false;
++    }
++    return serialized_size(scanner) + 4 + word->size <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
++}
++
++// Whether the state would still serialize with one more literal. That also
++// keeps the literal count within the one byte it is stored in.
++static inline bool literal_fits(const Scanner *scanner) {
++    return serialized_size(scanner) + LITERAL_SERIALIZED_SIZE <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
++}
++
+ static inline void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
+     unsigned size = 0;
+     scanner->has_leading_whitespace = false;
+@@ -136,7 +175,8 @@ static inline void deserialize(Scanner *scanner, const char *buffer, unsigned le
+         literal.type = (TokenType)(buffer[size++]);
+         literal.open_delimiter = (unsigned char)buffer[size++];
+         literal.close_delimiter = (unsigned char)buffer[size++];
+-        literal.nesting_depth = (unsigned char)buffer[size++];
++        memcpy(&literal.nesting_depth, &buffer[size], sizeof(int32_t));
++        size += sizeof(int32_t);
+         literal.allows_interpolation = buffer[size++];
+         array_push(&scanner->literal_stack, literal);
+     }
+@@ -966,6 +1006,9 @@ static inline bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symb
+ 
+                 switch (lexer->lookahead) {
+                     case '"':
++                        if (!literal_fits(scanner)) {
++                            return false;
++                        }
+                         advance(lexer);
+                         literal.open_delimiter = '"';
+                         literal.close_delimiter = '"';
+@@ -975,6 +1018,9 @@ static inline bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symb
+                         return true;
+ 
+                     case '\'':
++                        if (!literal_fits(scanner)) {
++                            return false;
++                        }
+                         advance(lexer);
+                         literal.open_delimiter = '\'';
+                         literal.close_delimiter = '\'';
+@@ -1056,7 +1102,7 @@ static inline bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symb
+             }
+ 
+             scan_heredoc_word(lexer, &heredoc);
+-            if (heredoc.word.size == 0) {
++            if (heredoc.word.size == 0 || !heredoc_fits(scanner, &heredoc.word)) {
+                 array_delete(&heredoc.word);
+                 return false;
+             }
+@@ -1065,6 +1111,9 @@ static inline bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symb
+             return true;
+         }
+ 
++        if (!literal_fits(scanner)) {
++            return false;
++        }
+         if (scan_open_delimiter(scanner, lexer, &literal, valid_symbols)) {
+             array_push(&scanner->literal_stack, literal);
+             lexer->result_symbol = literal.type;
+diff --git a/langs/group-maple/yaml/def/grammar/scanner.c b/langs/group-maple/yaml/def/grammar/scanner.c
+index 7168d53..d7a7ecb 100644
+--- a/langs/group-maple/yaml/def/grammar/scanner.c
++++ b/langs/group-maple/yaml/def/grammar/scanner.c
+@@ -177,7 +177,18 @@ static unsigned serialize(Scanner *scanner, char *buffer) {
+     int16_t *typ_itr = scanner->ind_typ_stk.contents + 1;
+     int16_t *typ_end = scanner->ind_typ_stk.contents + scanner->ind_typ_stk.size;
+     int16_t *len_itr = scanner->ind_len_stk.contents + 1;
+-    for (; typ_itr != typ_end && size < TREE_SITTER_SERIALIZATION_BUFFER_SIZE; ++typ_itr, ++len_itr) {
++    // Each entry takes 4 bytes; check room for all of them before writing.
++    //
++    // Indents that don't fit (past ~253 levels) are dropped on purpose. The
++    // scanner is restored from this state before every scan, so it
++    // consistently behaves as if the stack stopped there: deeper collections
++    // still get their start tokens but aren't tracked. The tree is too
++    // shallow past that depth, but what follows is still tokenized, so
++    // highlighting carries on. Declining the token that pushes the indent
++    // was measured to be much worse: nothing else can start that collection,
++    // so the rest of the document lost its highlighting.
++    for (; typ_itr != typ_end && size + 2 * sizeof(int16_t) <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
++         ++typ_itr, ++len_itr) {
+         *(int16_t *)&buffer[size] = *typ_itr;
+         size += sizeof(int16_t);
+         *(int16_t *)&buffer[size] = *len_itr;
+diff --git a/langs/group-moss/tlaplus/def/grammar/scanner.c b/langs/group-moss/tlaplus/def/grammar/scanner.c
+index bf24441..cefbbba 100644
+--- a/langs/group-moss/tlaplus/def/grammar/scanner.c
++++ b/langs/group-moss/tlaplus/def/grammar/scanner.c
+@@ -1828,6 +1828,35 @@
+ 
+   };
+ 
++    /**
++     * Whether the nested scanner's state fits tree-sitter's fixed
++     * TREE_SITTER_SERIALIZATION_BUFFER_SIZE buffer. Junction-list and proof
++     * nesting are unbounded.
++     *
++     * @param this The NestedScanner state.
++     * @return Whether nested_scanner_serialize can write the state.
++     */
++    static bool nested_scanner_state_fits(
++      const struct NestedScanner* const this
++    ) {
++      // The element-count checks come first so the int16 nest_address casts
++      // in scanner_try_serialize can't wrap; each element is >= 1 byte, so
++      // a count over the buffer size can never fit anyway.
++      const struct Scanner* const current = &this->current_context;
++      if (current->jlists.size > TREE_SITTER_SERIALIZATION_BUFFER_SIZE ||
++          current->proofs.size > TREE_SITTER_SERIALIZATION_BUFFER_SIZE ||
++          this->enclosing_contexts.size > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
++        return false;
++      }
++      size_t total = sizeof(nest_address)
++        + (this->enclosing_contexts.size + 1) * sizeof(unsigned)
++        + scanner_serialized_size(current);
++      for (unsigned i = 0; i < this->enclosing_contexts.size; i++) {
++        total += array_get(&this->enclosing_contexts, i)->size;
++      }
++      return total <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
++    }
++
+     /**
+      * Serialize the nested scanner into a buffer.
+      *
+@@ -1842,6 +1871,13 @@
+       unsigned offset = 0;
+       unsigned copied = 0;
+ 
++      // The scan entry point declines any token whose state doesn't fit, so
++      // this is a backstop: give up (empty state) rather than write past the
++      // buffer.
++      if (!nested_scanner_state_fits(this)) {
++        return 0;
++      }
++
+       // First write number of enclosing contexts (guaranteed to be >= 1)
+       nest_address const context_depth = this->enclosing_contexts.size + 1;
+       copied = sizeof(nest_address);
+@@ -2035,6 +2071,13 @@
+     const bool* const valid_symbols
+   ) {
+     struct NestedScanner* const scanner = (struct NestedScanner*)(payload);
+-    return nested_scan(scanner, lexer, valid_symbols);
++    // Decline a token whose state wouldn't serialize (e.g. a junction list
++    // a few hundred deep). Serializing nothing instead would reset the
++    // scanner mid-module: inside a PlusCal block that forgets the enclosing
++    // context, and PCAL_END could never be emitted. The state is restored from the
++    // last accepted token before every scan, so declining here leaves
++    // nothing behind.
++    return nested_scan(scanner, lexer, valid_symbols)
++      && nested_scanner_state_fits(scanner);
+   }
+ 
+diff --git a/langs/group-pine/swift/def/grammar/scanner.c b/langs/group-pine/swift/def/grammar/scanner.c
+index fdc2484..2615afe 100644
+--- a/langs/group-pine/swift/def/grammar/scanner.c
++++ b/langs/group-pine/swift/def/grammar/scanner.c
+@@ -234,7 +234,7 @@ struct ScannerState {
+ };
+ 
+ void *tree_sitter_swift_external_scanner_create() {
+-    return calloc(0, sizeof(struct ScannerState));
++    return calloc(1, sizeof(struct ScannerState));
+ }
+ 
+ void tree_sitter_swift_external_scanner_destroy(void *payload) {
+diff --git a/langs/group-willow/markdown/def/grammar/scanner.c b/langs/group-willow/markdown/def/grammar/scanner.c
+index c7103cb..dd14842 100644
+--- a/langs/group-willow/markdown/def/grammar/scanner.c
++++ b/langs/group-willow/markdown/def/grammar/scanner.c
+@@ -218,7 +218,34 @@ typedef struct {
+     bool simulate;
+ } Scanner;
+ 
+-static void push_block(Scanner *s, Block b) {
++// The most open blocks `serialize` can store after its 5 fixed bytes in
++// tree-sitter's TREE_SITTER_SERIALIZATION_BUFFER_SIZE buffer.
++#define MAX_OPEN_BLOCKS \
++    ((TREE_SITTER_SERIALIZATION_BUFFER_SIZE - 5) / sizeof(Block))
++
++// Returns false, without pushing, when the stack is full. Block nesting is
++// unbounded (`> > > ...`), but a block that can't be serialized would vanish
++// before the next token, so callers decline the token that opens it: the
++// parser then never has an open block the scanner isn't tracking, which a
++// later BLOCK_CLOSE would otherwise be matched against the wrong block.
++// (The limit also keeps the count within the uint8_t `matched` is compared
++// in.)
++//
++// A simulated scan (the paragraph-interrupt lookahead) pushes nothing but
++// gets the same answer, so it can't report a block start that the real scan
++// then declines: that would end the paragraph for a block that never opens.
++// The lookahead runs before the blocks the new line didn't match are closed,
++// and the real scan pushes after they are, so it checks against the `matched`
++// blocks that will still be open; checking the whole stack would decline,
++// say, a list item on a lazy line under a full stack of quotes.
++static bool push_block(Scanner *s, Block b) {
++    size_t open = s->simulate ? s->matched : s->open_blocks.size;
++    if (open >= MAX_OPEN_BLOCKS) {
++        return false;
++    }
++    if (s->simulate) {
++        return true;
++    }
+     if (s->open_blocks.size == s->open_blocks.capacity) {
+         s->open_blocks.capacity =
+             s->open_blocks.capacity ? s->open_blocks.capacity << 1 : 8;
+@@ -229,9 +256,15 @@ static void push_block(Scanner *s, Block b) {
+     }
+ 
+     s->open_blocks.items[s->open_blocks.size++] = b;
++    return true;
+ }
+ 
+ static inline Block pop_block(Scanner *s) {
++    // Error recovery can ask to close a block the scanner never opened;
++    // never underflow the stack.
++    if (s->open_blocks.size == 0) {
++        return ANONYMOUS;
++    }
+     return s->open_blocks.items[--s->open_blocks.size];
+ }
+ 
+@@ -244,6 +277,11 @@ static unsigned serialize(Scanner *s, char *buffer) {
+     buffer[size++] = (char)s->column;
+     buffer[size++] = (char)s->fenced_code_block_delimiter_length;
+     size_t blocks_count = s->open_blocks.size;
++    // push_block keeps the stack within MAX_OPEN_BLOCKS; clamp anyway so
++    // this can never write past tree-sitter's fixed-size buffer.
++    if (blocks_count > MAX_OPEN_BLOCKS) {
++        blocks_count = MAX_OPEN_BLOCKS;
++    }
+     if (blocks_count > 0) {
+         memcpy(&buffer[size], s->open_blocks.items,
+                blocks_count * sizeof(Block));
+@@ -448,8 +486,8 @@ static bool parse_fenced_code_block(Scanner *s, const char delimiter,
+             lexer->result_symbol = delimiter == '`'
+                                        ? FENCED_CODE_BLOCK_START_BACKTICK
+                                        : FENCED_CODE_BLOCK_START_TILDE;
+-            if (!s->simulate)
+-                push_block(s, FENCED_CODE_BLOCK);
++            if (!push_block(s, FENCED_CODE_BLOCK))
++                return false;
+             // Remember the length of the delimiter for later, since we need it
+             // to decide whether a sequence of backticks can close the block.
+             s->fenced_code_block_delimiter_length = level;
+@@ -534,8 +572,8 @@ static bool parse_star(Scanner *s, TSLexer *lexer, const bool *valid_symbols) {
+             s->indentation = extra_indentation;
+             extra_indentation = temp;
+         }
+-        if (!s->simulate)
+-            push_block(s, (Block)(LIST_ITEM + extra_indentation));
++        if (!push_block(s, (Block)(LIST_ITEM + extra_indentation)))
++            return false;
+         lexer->result_symbol =
+             dont_interrupt ? LIST_MARKER_STAR_DONT_INTERRUPT : LIST_MARKER_STAR;
+         return true;
+@@ -577,8 +615,8 @@ static bool parse_block_quote(Scanner *s, TSLexer *lexer,
+             s->indentation += advance(s, lexer) - 1;
+         }
+         lexer->result_symbol = BLOCK_QUOTE_START;
+-        if (!s->simulate)
+-            push_block(s, BLOCK_QUOTE);
++        if (!push_block(s, BLOCK_QUOTE))
++            return false;
+         return true;
+     }
+     return false;
+@@ -718,8 +756,8 @@ static bool parse_plus(Scanner *s, TSLexer *lexer, const bool *valid_symbols) {
+                     s->indentation = extra_indentation;
+                     extra_indentation = temp;
+                 }
+-                if (!s->simulate)
+-                    push_block(s, (Block)(LIST_ITEM + extra_indentation));
++                if (!push_block(s, (Block)(LIST_ITEM + extra_indentation)))
++                    return false;
+                 return true;
+             }
+         }
+@@ -784,9 +822,9 @@ static bool parse_ordered_list_marker(Scanner *s, TSLexer *lexer,
+                         s->indentation = extra_indentation;
+                         extra_indentation = temp;
+                     }
+-                    if (!s->simulate)
+-                        push_block(
+-                            s, (Block)(LIST_ITEM + extra_indentation + digits));
++                    if (!push_block(
++                            s, (Block)(LIST_ITEM + extra_indentation + digits)))
++                        return false;
+                     return true;
+                 }
+             }
+@@ -869,8 +907,8 @@ static bool parse_minus(Scanner *s, TSLexer *lexer, const bool *valid_symbols) {
+                 s->indentation = extra_indentation;
+                 extra_indentation = temp;
+             }
+-            if (!s->simulate)
+-                push_block(s, (Block)(LIST_ITEM + extra_indentation));
++            if (!push_block(s, (Block)(LIST_ITEM + extra_indentation)))
++                return false;
+             lexer->result_symbol = dont_interrupt
+                                        ? LIST_MARKER_MINUS_DONT_INTERRUPT
+                                        : LIST_MARKER_MINUS;
+@@ -950,8 +988,8 @@ static bool parse_html_block(Scanner *s, TSLexer *lexer,
+     if (lexer->lookahead == '?' && valid_symbols[HTML_BLOCK_3_START]) {
+         advance(s, lexer);
+         lexer->result_symbol = HTML_BLOCK_3_START;
+-        if (!s->simulate)
+-            push_block(s, ANONYMOUS);
++        if (!push_block(s, ANONYMOUS))
++            return false;
+         return true;
+     }
+     if (lexer->lookahead == '!') {
+@@ -962,16 +1000,16 @@ static bool parse_html_block(Scanner *s, TSLexer *lexer,
+             if (lexer->lookahead == '-' && valid_symbols[HTML_BLOCK_2_START]) {
+                 advance(s, lexer);
+                 lexer->result_symbol = HTML_BLOCK_2_START;
+-                if (!s->simulate)
+-                    push_block(s, ANONYMOUS);
++                if (!push_block(s, ANONYMOUS))
++                    return false;
+                 return true;
+             }
+         } else if ('A' <= lexer->lookahead && lexer->lookahead <= 'Z' &&
+                    valid_symbols[HTML_BLOCK_4_START]) {
+             advance(s, lexer);
+             lexer->result_symbol = HTML_BLOCK_4_START;
+-            if (!s->simulate)
+-                push_block(s, ANONYMOUS);
++            if (!push_block(s, ANONYMOUS))
++                return false;
+             return true;
+         } else if (lexer->lookahead == '[') {
+             advance(s, lexer);
+@@ -989,8 +1027,8 @@ static bool parse_html_block(Scanner *s, TSLexer *lexer,
+                                     valid_symbols[HTML_BLOCK_5_START]) {
+                                     advance(s, lexer);
+                                     lexer->result_symbol = HTML_BLOCK_5_START;
+-                                    if (!s->simulate)
+-                                        push_block(s, ANONYMOUS);
++                                    if (!push_block(s, ANONYMOUS))
++                                        return false;
+                                     return true;
+                                 }
+                             }
+@@ -1035,8 +1073,8 @@ static bool parse_html_block(Scanner *s, TSLexer *lexer,
+                         }
+                     } else if (valid_symbols[HTML_BLOCK_1_START]) {
+                         lexer->result_symbol = HTML_BLOCK_1_START;
+-                        if (!s->simulate)
+-                            push_block(s, ANONYMOUS);
++                        if (!push_block(s, ANONYMOUS))
++                            return false;
+                         return true;
+                     }
+                 }
+@@ -1055,8 +1093,8 @@ static bool parse_html_block(Scanner *s, TSLexer *lexer,
+                 if (strcmp(name, HTML_TAG_NAMES_RULE_7[i]) == 0 &&
+                     valid_symbols[HTML_BLOCK_6_START]) {
+                     lexer->result_symbol = HTML_BLOCK_6_START;
+-                    if (!s->simulate)
+-                        push_block(s, ANONYMOUS);
++                    if (!push_block(s, ANONYMOUS))
++                        return false;
+                     return true;
+                 }
+             }
+@@ -1168,8 +1206,8 @@ static bool parse_html_block(Scanner *s, TSLexer *lexer,
+     }
+     if (lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+         lexer->result_symbol = HTML_BLOCK_7_START;
+-        if (!s->simulate)
+-            push_block(s, ANONYMOUS);
++        if (!push_block(s, ANONYMOUS))
++            return false;
+         return true;
+     }
+     return false;
+@@ -1360,8 +1398,8 @@ static bool scan(Scanner *s, TSLexer *lexer, const bool *valid_symbols) {
+             if (s->indentation >= 4 && lexer->lookahead != '\n' &&
+                 lexer->lookahead != '\r') {
+                 lexer->result_symbol = INDENTED_CHUNK_START;
+-                if (!s->simulate)
+-                    push_block(s, INDENTED_CODE_BLOCK);
++                if (!push_block(s, INDENTED_CODE_BLOCK))
++                    return false;
+                 s->indentation -= 4;
+                 return true;
+             }
+diff --git a/langs/group-willow/typst/def/grammar/scanner.c b/langs/group-willow/typst/def/grammar/scanner.c
+index 0468564..13f1b14 100644
+--- a/langs/group-willow/typst/def/grammar/scanner.c
++++ b/langs/group-willow/typst/def/grammar/scanner.c
+@@ -174,7 +174,7 @@ static void vec_u32_push(struct vec_u32* self, uint32_t value) {
+ static uint32_t vec_u32_pop(struct vec_u32* self) {
+ 	assert(self != NULL, "vec_u32_pop");
+ 	assert(self->len > 0, "vec_u32_pop: empty vec");
+-	return self->vec[self->len--];
++	return self->vec[--self->len];
+ }
+ static size_t vec_u32_serialize(struct vec_u32* self, char* buffer) {
+ 	assert(self != NULL, "vec_u32_serialize");
+@@ -342,11 +342,26 @@ void tree_sitter_typst_external_scanner_destroy(void *payload) {
+ 	free(self);
+ }
+ 
++// Whether the state fits tree-sitter's fixed
++// TREE_SITTER_SERIALIZATION_BUFFER_SIZE buffer. Indentation and container
++// nesting are unbounded (`#[#[#[...`).
++static bool scanner_state_fits(const struct scanner* self) {
++	size_t needed = 2 * sizeof(size_t)
++		+ (self->indentation.len + self->containers.len) * sizeof(uint32_t)
++		+ 4;
++	return needed <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
++}
++
+ unsigned tree_sitter_typst_external_scanner_serialize(
+ 	void *payload,
+ 	char *buffer
+ ) {
+ 	struct scanner* self = payload;
++	// The scan entry point declines any token whose state doesn't fit, so
++	// this is a backstop: never write past the buffer.
++	if (!scanner_state_fits(self)) {
++		return 0;
++	}
+ 	size_t written = 0;
+ 	written += vec_u32_serialize(&self->indentation, buffer + written);
+ 	written += vec_u32_serialize(&self->containers, buffer + written);
+@@ -433,10 +448,30 @@ static bool parse_space(struct scanner* self, TSLexer* lexer) {
+ 	lex_accept(TOKEN_SPACE);
+ }
+ 
++static bool scanner_scan(
++	void *payload,
++	TSLexer *lexer,
++	const bool *valid_symbols
++);
++
+ bool tree_sitter_typst_external_scanner_scan(
+ 	void *payload,
+ 	TSLexer *lexer,
+ 	const bool *valid_symbols
++) {
++	// Decline a token whose state wouldn't serialize. Serializing nothing
++	// instead would reset the scanner mid-document: the containers still open
++	// in the parser would be forgotten and never closed. The state is
++	// restored from the last accepted token before every scan, so declining
++	// here leaves nothing behind.
++	return scanner_scan(payload, lexer, valid_symbols)
++		&& scanner_state_fits(payload);
++}
++
++static bool scanner_scan(
++	void *payload,
++	TSLexer *lexer,
++	const bool *valid_symbols
+ ) {
+ 	struct scanner* self = payload;
+ 	lexer->mark_end(lexer);
+-- 
+2.50.1
+

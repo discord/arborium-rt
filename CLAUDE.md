@@ -474,7 +474,20 @@ and the measurements behind its constants. `patches/arborium/0006`–`0008`
 do the same for the parse (error recovery on inputs like repeated kotlin
 `-}` is superlinear): a parse stops when its allotment, in the same fuel,
 is spent. See `0008`'s commit message for the parse cost model, its
-calibration, and what it doesn't cover. Changing `TSParseState` or `TSQueryCursorState` changes the
+calibration, and what it doesn't cover. `patches/arborium/0009`–`0011` fix
+memory-safety bugs in grammar external scanners (hangs, stack underflows, and
+state serialization that overran tree-sitter's 1024-byte
+`TREE_SITTER_SERIALIZATION_BUFFER_SIZE` buffer); any scanner whose serialized
+state can grow with input must bound it, and
+`packages/arborium-rt-wasm/test/scanner-state-bounds.test.mts` is where new
+cases go (other scanner bugs go in `scanner-regressions.test.mts`). In wasm
+many of these bugs corrupt memory without trapping, so a regression test
+usually has to check highlighting, not just that the call returns. The scanner suites read grammars from `target/grammars/`, which
+`pretest` doesn't build: outside CI a case whose grammar isn't built is
+skipped, so run `build wasm grammars <lang>` first. Check that a new case
+fails without its fix by pointing `ARBORIUM_RT_TEST_GRAMMARS` at a build made
+with the patch reverted (with it set, nothing is skipped: a grammar missing from
+that build fails its cases). Changing `TSParseState` or `TSQueryCursorState` changes the
 host's C, so rebuild the host (`build wasm host`) along with the runtime.
 
 `./scripts/arborium-rt bootstrap` is **idempotent**: it resets each
