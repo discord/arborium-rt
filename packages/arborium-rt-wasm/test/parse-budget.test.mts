@@ -10,6 +10,11 @@ import {
 	MARKDOWN_HIGHLIGHTS_SCM,
 	MARKDOWN_INJECTIONS_SCM,
 } from "./artifacts.mts";
+import {
+	runCase,
+	skipWithoutGrammar,
+	TEST_TIMEOUT_MS,
+} from "./scanner-worker.mjs";
 
 // Coverage for the parse side of the fuel pool. Parsing is metered in the
 // same fuel as queries (`PARSE_FUEL_PER_*` in arborium-plugin-runtime), and
@@ -256,3 +261,32 @@ it("bounds a document's parsing by the pool, not by the number of injected block
 		kotlin.unregister();
 	}
 });
+
+// Abandoning a parse frees its whole graph-structured stack. Upstream
+// tree-sitter's stack_node_release recursed once per merged version, and
+// fsharp error recovery on this 178-byte input merges enough versions that
+// freeing the abandoned parse nested tens of thousands of frames deep, far
+// past the wasm stack, so the overflow corrupted memory and the call trapped
+// ("null function or function signature mismatch"). Patch 0012 makes it
+// iterative. The fix only matters on the abandoned-parse path, so the test
+// also checks the input still runs out of fuel: if a change to the fuel
+// constants lets it finish, this needs a new input.
+// The fix is in the host, not the grammar, so ARBORIUM_RT_TEST_GRAMMARS can't
+// show this failing without it; that needs a host built with 0012 reverted.
+// Runs in a worker so a regression can't take the test process down.
+it.skipIf(skipWithoutGrammar("fsharp"))(
+	"frees an abandoned parse with many merged stack versions",
+	async () => {
+		const text = `let C(=let=\n| \n${"            \n  \n".repeat(10)} | `;
+		const followUp = 'let add x y = x + y\nprintfn "%d" (add 1 2)\n';
+		const [attacked, fresh] = await Promise.all([
+			runCase({ lang: "fsharp", text, followUp }),
+			runCase({ lang: "fsharp", text: followUp }),
+		]);
+		expect(Array.isArray(attacked.captures)).toBe(true);
+		expect(attacked.outOfFuel).toBe(true);
+		expect(fresh.captures.length).toBeGreaterThan(0);
+		expect(attacked.followUpCaptures).toEqual(fresh.captures);
+	},
+	TEST_TIMEOUT_MS,
+);
