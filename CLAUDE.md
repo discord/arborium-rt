@@ -391,7 +391,7 @@ Two pinned submodules live under `third_party/`:
       (`parse_fuel_cost`) and breaks when the caller's allotment
       (`set_text_with_fuel`) is spent. A session whose parse ran out queries
       as empty + `out_of_fuel` rather than erroring. Unpublished upstream.
-    - `arborium-tree-sitter` — **patched** four times: to skip static
+    - `arborium-tree-sitter` — **patched** five times: to skip static
       tree-sitter C linking on emscripten (the MAIN_MODULE resolves those
       symbols), to publish the cursor's in-progress match count on
       `TSQueryCursorState` so the fuel meter can weight by it, to publish
@@ -402,7 +402,12 @@ Two pinned submodules live under `third_party/`:
       `#match?` predicates with regex-lite instead of regex. The regex crate's
       automata, literal optimizations and Unicode tables were ~80% of the
       runtime SIDE_MODULE; every bundled query regex is a simple ASCII
-      pattern, and regex-lite is still linear-time.
+      pattern, and regex-lite is still linear-time. Patch 0012 makes
+      `stack_node_release` iterative: upstream recursed once per merged
+      stack version, so freeing an abandoned (out-of-fuel) parse after heavy
+      error recovery overflowed the small wasm stack and trapped. Recursion
+      whose depth follows the input is unsafe in the host, which has no
+      stack check.
     - `arborium-wire` — **patched** to carry `fuel_used` / `out_of_fuel`
       on both `ParseResult` types. Unpublished upstream.
     - `arborium-highlight`, `arborium-theme` — consumed with

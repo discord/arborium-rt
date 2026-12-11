@@ -1,0 +1,193 @@
+From 180b937ad1ad01d2b931db798b549211371eb5f5 Mon Sep 17 00:00:00 2001
+From: Will Nelson <will.nelson@discordapp.com>
+Date: Fri, 11 Dec 2026 19:08:31 +0000
+Subject: [PATCH] tree-sitter: release stack nodes iteratively
+
+stack_node_release followed a node's first predecessor with a goto but
+recursed into every other link. Those links come from merged stack
+versions, so the recursion nests once per merge, and freeing a stack that
+error recovery has merged many times goes very deep.
+
+That happens whenever a parse is abandoned: the fuel meter halts it, and
+ts_parser_reset frees the whole graph-structured stack. On the 178-byte
+fsharp input `let C(=let=\n| \n` + `"            \n  \n" x 10` + ` | `,
+the release nested ~20k frames after 1,000 progress callbacks and ~65k
+after 3,000 (counted natively); at 10,000 it overflowed an 8 MB native
+stack. The wasm host runs on emscripten's default stack, far smaller, and
+has no stack check, so the overflow ran into linear memory below the stack
+and the highlight call trapped with "null function or function signature
+mismatch".
+
+Push the other links onto an explicit worklist instead. Nodes are freed in
+a different order than before, which doesn't matter: each is freed once
+its ref count reaches zero either way. The worklist lives on the Stack
+next to the node pool, so releases reuse one allocation: a worklist per
+call would allocate and free for every freed node with more than one
+link, which is what heavy error recovery produces most.
+---
+ crates/arborium-tree-sitter/src/stack.c | 78 +++++++++++++++----------
+ 1 file changed, 48 insertions(+), 30 deletions(-)
+
+diff --git a/crates/arborium-tree-sitter/src/stack.c b/crates/arborium-tree-sitter/src/stack.c
+index 9142007..5d2940e 100644
+--- a/crates/arborium-tree-sitter/src/stack.c
++++ b/crates/arborium-tree-sitter/src/stack.c
+@@ -66,6 +66,9 @@ struct Stack {
+   StackSliceArray slices;
+   Array(StackIterator) iterators;
+   StackNodeArray node_pool;
++  // Worklist for stack_node_release, empty between calls. Kept here so a
++  // release reuses its allocation instead of allocating one each time.
++  StackNodeArray release_queue;
+   StackNode *base_node;
+   SubtreePool *subtree_pool;
+ };
+@@ -87,37 +90,49 @@ static void stack_node_retain(StackNode *self) {
+   ts_assert(self->ref_count != 0);
+ }
+ 
++// Iterative: the first predecessor is followed in place, and the other
++// (merge) links go on an explicit worklist. Recursing on merge links, as
++// upstream does, nests once per merged version, which overflows the small
++// wasm stack once error recovery has merged enough versions. `pending` is
++// the worklist, which must be empty on entry and is left empty.
+ static void stack_node_release(
+   StackNode *self,
+   StackNodeArray *pool,
++  StackNodeArray *pending,
+   SubtreePool *subtree_pool
+ ) {
+-recur:
+-  ts_assert(self->ref_count != 0);
+-  self->ref_count--;
+-  if (self->ref_count > 0) return;
+-
+-  StackNode *first_predecessor = NULL;
+-  if (self->link_count > 0) {
+-    for (unsigned i = self->link_count - 1; i > 0; i--) {
+-      StackLink link = self->links[i];
+-      if (link.subtree.ptr) ts_subtree_release(subtree_pool, link.subtree);
+-      stack_node_release(link.node, pool, subtree_pool);
+-    }
+-    StackLink link = self->links[0];
+-    if (link.subtree.ptr) ts_subtree_release(subtree_pool, link.subtree);
+-    first_predecessor = self->links[0].node;
+-  }
++  ts_assert(pending->size == 0);
++  for (;;) {
++    ts_assert(self->ref_count != 0);
++    self->ref_count--;
++
++    StackNode *first_predecessor = NULL;
++    if (self->ref_count == 0) {
++      if (self->link_count > 0) {
++        for (unsigned i = self->link_count - 1; i > 0; i--) {
++          StackLink link = self->links[i];
++          if (link.subtree.ptr) ts_subtree_release(subtree_pool, link.subtree);
++          array_push(pending, link.node);
++        }
++        StackLink link = self->links[0];
++        if (link.subtree.ptr) ts_subtree_release(subtree_pool, link.subtree);
++        first_predecessor = self->links[0].node;
++      }
+ 
+-  if (pool->size < MAX_NODE_POOL_SIZE) {
+-    array_push(pool, self);
+-  } else {
+-    ts_free(self);
+-  }
++      if (pool->size < MAX_NODE_POOL_SIZE) {
++        array_push(pool, self);
++      } else {
++        ts_free(self);
++      }
++    }
+ 
+-  if (first_predecessor) {
+-    self = first_predecessor;
+-    goto recur;
++    if (first_predecessor) {
++      self = first_predecessor;
++    } else if (pending->size > 0) {
++      self = array_pop(pending);
++    } else {
++      break;
++    }
+   }
+ }
+ 
+@@ -266,6 +281,7 @@ static void stack_node_add_link(
+ static void stack_head_delete(
+   StackHead *self,
+   StackNodeArray *pool,
++  StackNodeArray *pending,
+   SubtreePool *subtree_pool
+ ) {
+   if (self->node) {
+@@ -279,7 +295,7 @@ static void stack_head_delete(
+       array_delete(self->summary);
+       ts_free(self->summary);
+     }
+-    stack_node_release(self->node, pool, subtree_pool);
++    stack_node_release(self->node, pool, pending, subtree_pool);
+   }
+ }
+ 
+@@ -425,6 +441,7 @@ Stack *ts_stack_new(SubtreePool *subtree_pool) {
+   array_init(&self->slices);
+   array_init(&self->iterators);
+   array_init(&self->node_pool);
++  array_init(&self->release_queue);
+   array_reserve(&self->heads, 4);
+   array_reserve(&self->slices, 4);
+   array_reserve(&self->iterators, 4);
+@@ -442,9 +459,9 @@ void ts_stack_delete(Stack *self) {
+     array_delete(&self->slices);
+   if (self->iterators.contents)
+     array_delete(&self->iterators);
+-  stack_node_release(self->base_node, &self->node_pool, self->subtree_pool);
++  stack_node_release(self->base_node, &self->node_pool, &self->release_queue, self->subtree_pool);
+   for (uint32_t i = 0; i < self->heads.size; i++) {
+-    stack_head_delete(array_get(&self->heads, i), &self->node_pool, self->subtree_pool);
++    stack_head_delete(array_get(&self->heads, i), &self->node_pool, &self->release_queue, self->subtree_pool);
+   }
+   array_clear(&self->heads);
+   if (self->node_pool.contents) {
+@@ -452,6 +469,7 @@ void ts_stack_delete(Stack *self) {
+       ts_free(*array_get(&self->node_pool, i));
+     array_delete(&self->node_pool);
+   }
++  array_delete(&self->release_queue);
+   array_delete(&self->heads);
+   ts_free(self);
+ }
+@@ -669,7 +687,7 @@ bool ts_stack_has_advanced_since_error(const Stack *self, StackVersion version)
+ }
+ 
+ void ts_stack_remove_version(Stack *self, StackVersion version) {
+-  stack_head_delete(array_get(&self->heads, version), &self->node_pool, self->subtree_pool);
++  stack_head_delete(array_get(&self->heads, version), &self->node_pool, &self->release_queue, self->subtree_pool);
+   array_erase(&self->heads, version);
+ }
+ 
+@@ -683,7 +701,7 @@ void ts_stack_renumber_version(Stack *self, StackVersion v1, StackVersion v2) {
+     source_head->summary = target_head->summary;
+     target_head->summary = NULL;
+   }
+-  stack_head_delete(target_head, &self->node_pool, self->subtree_pool);
++  stack_head_delete(target_head, &self->node_pool, &self->release_queue, self->subtree_pool);
+   *target_head = *source_head;
+   array_erase(&self->heads, v1);
+ }
+@@ -766,7 +784,7 @@ Subtree ts_stack_resume(Stack *self, StackVersion version) {
+ void ts_stack_clear(Stack *self) {
+   stack_node_retain(self->base_node);
+   for (uint32_t i = 0; i < self->heads.size; i++) {
+-    stack_head_delete(array_get(&self->heads, i), &self->node_pool, self->subtree_pool);
++    stack_head_delete(array_get(&self->heads, i), &self->node_pool, &self->release_queue, self->subtree_pool);
+   }
+   array_clear(&self->heads);
+   array_push(&self->heads, ((StackHead) {
+-- 
+2.50.1
+

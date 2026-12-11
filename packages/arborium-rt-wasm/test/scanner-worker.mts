@@ -45,6 +45,9 @@ export type Captures = [string, string][];
 
 export interface CaseResult {
 	captures: Captures;
+	/** Whether highlighting `Case.text` ran out of fuel, i.e. its parse or
+	 * query was abandoned part-way. */
+	outOfFuel: boolean;
 	/** Captures for `Case.followUp`, when one was given. */
 	followUpCaptures?: Captures;
 }
@@ -70,18 +73,21 @@ const { readFile } = require("node:fs/promises");
 	const highlight = (source) => {
 		const session = grammar.createSession();
 		session.setText(source);
-		const { spans } = session.parse();
+		const { spans, out_of_fuel: outOfFuel } = session.parse();
 		// Exercise the themed pipeline too; it reparses nothing but runs the
 		// full query/dedup path over the same tree.
 		session.highlightToSpans();
 		session.free();
-		return spans.map((s) => [s.capture, source.slice(s.start, s.end)]);
+		return {
+			captures: spans.map((s) => [s.capture, source.slice(s.start, s.end)]),
+			outOfFuel,
+		};
 	};
-	const captures = highlight(text);
+	const { captures, outOfFuel } = highlight(text);
 	const followUpCaptures =
-		followUp === undefined ? undefined : highlight(followUp);
+		followUp === undefined ? undefined : highlight(followUp).captures;
 	grammar.unregister();
-	parentPort.postMessage({ captures, followUpCaptures });
+	parentPort.postMessage({ captures, outOfFuel, followUpCaptures });
 })().catch((err) => {
 	parentPort.postMessage({ error: String(err && err.stack ? err.stack : err) });
 });
