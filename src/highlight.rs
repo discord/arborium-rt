@@ -499,7 +499,19 @@ fn tagged_spans_to_html(source: &str, spans: Vec<TaggedByteSpan>, format: &HtmlF
     // open and the span is pushed onto the stack but never popped — leaving a
     // stray tag on top that would steal the next run of text. (Injected
     // grammars emit these, e.g. a zero-width marker at a statement boundary.)
-    let mut spans: Vec<TaggedByteSpan> = spans.into_iter().filter(|s| s.start < s.end).collect();
+    //
+    // Clamp spans to the trimmed source as well. A span covering a trimmed newline
+    // would otherwise have its close event past the end of the source, where it
+    // removes the span before the remaining text has been emitted.
+    let source_len = source.len() as u32;
+    let mut spans: Vec<TaggedByteSpan> = spans
+        .into_iter()
+        .map(|s| TaggedByteSpan {
+            end: s.end.min(source_len),
+            ..s
+        })
+        .filter(|s| s.start < s.end)
+        .collect();
     if spans.is_empty() {
         return html_escape(source);
     }
@@ -628,5 +640,43 @@ pub fn decode_format(code: u32, prefix: &str) -> HtmlFormat {
         2 => HtmlFormat::ClassNames,
         3 => HtmlFormat::ClassNamesWithPrefix(prefix.to_string()),
         _ => HtmlFormat::CustomElements,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(source: &str, spans: &[(u32, u32, &'static str)]) -> String {
+        let spans = spans
+            .iter()
+            .map(|&(start, end, tag)| TaggedByteSpan { start, end, tag })
+            .collect();
+        tagged_spans_to_html(source, spans, &HtmlFormat::CustomElements)
+    }
+
+    #[test]
+    fn html_keeps_tag_of_span_covering_trailing_newlines() {
+        assert_eq!(render("a // b\n", &[(2, 7, "c")]), "a <a-c>// b</a-c>");
+        assert_eq!(render("a // b\n\n", &[(2, 8, "c")]), "a <a-c>// b</a-c>");
+        // The same span without the newline renders the same.
+        assert_eq!(render("a // b\n", &[(2, 6, "c")]), "a <a-c>// b</a-c>");
+    }
+
+    #[test]
+    fn html_keeps_nested_tags_before_trailing_newlines() {
+        assert_eq!(
+            render("a b c\n", &[(0, 6, "s"), (2, 3, "k")]),
+            "<a-s>a </a-s><a-k>b</a-k><a-s> c</a-s>"
+        );
+        assert_eq!(
+            render("a b\n", &[(0, 4, "s"), (2, 4, "k")]),
+            "<a-s>a </a-s><a-k>b</a-k>"
+        );
+    }
+
+    #[test]
+    fn html_ignores_spans_of_only_trailing_newlines() {
+        assert_eq!(render("a\n\n", &[(1, 2, "s"), (2, 3, "k")]), "a");
     }
 }
